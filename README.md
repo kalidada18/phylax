@@ -3,9 +3,9 @@
 </p>
 
 <p align="center">
-  <strong>Host NDR sensor with web application attack detection, written in Rust.</strong><br>
-  Captures traffic on a Linux host, understands HTTP, TLS, DNS and HTTP/2, correlates signals from
-  four detection engines, and can block the source — in one binary, with no C/C++ runtime.
+  <strong>Real-time threat detection for public-facing services.</strong><br>
+  Watches network traffic as it happens — web attacks, protocol abuse, malicious payloads,
+  threat intel and suspicious behavior — correlates the signals, and blocks the source.
 </p>
 
 ---
