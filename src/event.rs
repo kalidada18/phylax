@@ -224,7 +224,7 @@ mod tests {
         ];
         let names = ["info", "low", "medium", "high", "critical"];
         for (s, n) in all.iter().zip(names) {
-            assert_eq!(s.as_str(), *n);
+            assert_eq!(s.as_str(), n);
         }
         assert!(all.windows(2).all(|w| w[0] < w[1]));
     }

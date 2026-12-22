@@ -185,7 +185,8 @@ mod tests {
         udp[2..4].copy_from_slice(&53u16.to_be_bytes());
         ip.extend_from_slice(&udp);
         ip.extend_from_slice(b"abc");
-        let p = parse_frame(&eth(0x86DD, &ip)).unwrap();
+        let frame = eth(0x86DD, &ip);
+        let p = parse_frame(&frame).unwrap();
         assert_eq!(p.key.src, "2000::".parse::<IpAddr>().unwrap());
         assert_eq!(p.key.dst, "2000::1".parse::<IpAddr>().unwrap());
         assert_eq!(p.key.sport, 5353);
