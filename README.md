@@ -1,61 +1,92 @@
-# Phylax
+<p align="center">
+  <img src="phylax.jpeg" alt="Phylax" width="300">
+</p>
 
-Host network detection and response sensor with web application attack detection.
-It captures traffic on a Linux host, reassembles TCP and HTTP/1 requests, runs layered detection, and emits JSONL flow records and events on stdout.
+<p align="center">
+  <strong>Host NDR sensor with web application attack detection, written in Rust.</strong><br>
+  Captures traffic on a Linux host, understands HTTP, detects attacks, and can block the source.
+</p>
 
-See [`design.md`](design.md) for the full design.
+---
 
-## Build
+Phylax watches traffic on a server or mirror port. It reassembles TCP flows, parses HTTP/1
+requests, and runs several detection layers against them — from rule-based web attack
+detection to IOC matching, payload scanning, and behavioral anomaly detection. Events and
+flow records go out as JSONL on stdout; high-confidence detections can turn into timed
+nftables blocks without taking the host offline.
 
-Rust 2021, Linux target. Dependencies: `libc`, `regex`, `serde`, `toml`, and optional `yara-x` (feature `yara`, enabled by default).
+Everything is in one binary, with no C/C++ runtime dependencies.
 
-```bash
-cargo build --release
-cargo build --release --no-default-features   # without yara-x
+## How it works
+
 ```
+ NIC ─► capture (AF_PACKET, fanout workers)
+          └─► TCP reassembly ─► HTTP/1 parse + validation
+                ├─► web rules (CRS-subset .conf packs)
+                ├─► IOC lookup (IP / CIDR)
+                ├─► YARA payload scan (on suspicion)
+                └─► anomaly / web-scan detection
+                      └─► JSONL events ─► nftables block + audit trail
+```
+
+Attacker-controlled state — flows, stream buffers, bodies, rule matches, blocks — is
+bounded everywhere with an explicit overflow policy, so malicious traffic can't exhaust
+the sensor. Every drop, refusal, and block is counted or audited.
+
+## Detect
+
+- **Web attacks** — CRS-style rules loaded from `.conf` files (SQLi, XSS, traversal,
+  command injection, Log4Shell/JNDI, SSTI, LDAP/XPath), plus a built-in starter pack and
+  a shadow pack for tuning before promotion.
+- **Protocol abuse** — malformed request lines, duplicate `Content-Length`,
+  `Transfer-Encoding` conflicts, obs-fold, missing Host, method allowlist, size limits.
+- **Threat intel** — IP and CIDR indicators with optional MITRE technique tags.
+- **Payloads** — YARA rules (`yara-x`), escalation-only by default.
+- **Behavior** — per-source scanner/fuzzer detection and sampled flow-size anomalies with
+  warm-up.
 
 ## Run
 
 Capture needs root or `CAP_NET_RAW`; nftables blocking needs `CAP_NET_ADMIN`.
 
 ```bash
-sudo ./target/release/phylax --config phylax.toml eth0 /path/to/ioc.txt
+sudo phylax --config phylax.toml eth0 /path/to/ioc.txt
 ```
 
-CLI:
+| Command | What it does |
+|---|---|
+| `phylax [--config FILE] [--learn] [IFACE] [IOC_FILE]` | Run the sensor |
+| `phylax --detect-profile` | Pick a host profile from CPU count |
+| `phylax doctor` | Check interface, nft, config, IOC and YARA paths |
+| `kill -HUP <pid>` | Reload the rule pack |
 
-```text
-phylax [--config FILE] [--learn] [IFACE] [IOC_FILE]
-phylax --detect-profile
-phylax doctor
-```
+Output is one JSON object per line on stdout: flow records (`"type":"flow"`) and events
+(`web_attack`, `protocol_abuse`, `ioc`, `payload`, `anomaly`, `response`, `web_shadow`).
 
-- `--learn` runs detection-only (no blocking) and prints per-rule match counts.
-- `phylax doctor` checks interface, config, nft binary, and IOC/YARA paths.
-- `kill -HUP <pid>` reloads rules.
+`--learn` runs without blocking and prints per-rule match counts so you can tune rules on
+real traffic first.
 
-Output is JSONL on stdout: flow records and events (`web_attack`, `protocol_abuse`, `ioc`, `payload`, `anomaly`, `response`, `web_shadow`).
+## Respond
 
-Detection runs a CRS-subset web rule engine (`.conf` loader plus built-in rules), IOC IP/CIDR matching, YARA scanning (escalation-only, `yara` feature), and lightweight anomaly/web-scan detection. Qualifying detections can block the source IP via nftables under safety rails.
+Qualifying `web_attack` / `ioc` events can block the source IP in nftables (`inet phylax`
+block sets) for a low or high TTL. The rails are enforced in code: reserved and protected
+IPs are never blocked, active blocks are capped, and every block, refusal, expiry, and
+unblock is an audit event. Set `response.dry_run = true` to see the commands without
+executing them.
 
-Admin endpoints are served on `127.0.0.1:9090`: `/health`, `/ready`, `/metrics`.
+## Operate
 
-## Config
+- Config: TOML, unknown keys rejected. Start from `phylax.toml.example`.
+- Admin on `127.0.0.1:9090`: `/health`, `/ready`, `/metrics` (Prometheus).
+- systemd unit in `packaging/phylax.service`.
+- Tests: `cargo test` (add `--no-default-features` to skip `yara-x`).
 
-Copy `phylax.toml.example` to `phylax.toml` and edit. Unknown keys are rejected.
-A systemd unit is in `packaging/phylax.service`.
+Full architecture, threat model, configuration surface, and roadmap: [`design.md`](design.md).
 
-## Test
+## Not yet
 
-```bash
-cargo test
-cargo test --no-default-features
-```
-
-## Not implemented yet
-
-XDP/Aya, HTTP/2, inline reverse proxy, forensic pcap, and rule signing.
+XDP/Aya kernel plane, HTTP/2, inline reverse proxy, forensic pcap, rule-pack signing.
 
 ## License
 
-See [LICENSE](LICENSE).
+[LICENSE](LICENSE)
