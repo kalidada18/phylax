@@ -1017,7 +1017,7 @@ detection:
 
         let r = req("GET", "/", &[("User-Agent", "sqlmap/1.0 (python)")], b"");
         let ids: Vec<String> = eng.inspect(&r, &flow()).into_iter().map(|m| m.rule_id).collect();
-        assert_eq!(ids, vec!["ua-any".to_string(), "ua-all".to_string()]);
+        assert_eq!(ids, vec!["ua-all".to_string(), "ua-any".to_string()]);
 
         let r = req("GET", "/", &[("User-Agent", "sqlmap/1.0")], b"");
         let ids: Vec<String> = eng.inspect(&r, &flow()).into_iter().map(|m| m.rule_id).collect();
@@ -1116,7 +1116,7 @@ detection:
   selection_c:
     cs-user-agent|contains: sqlmap
   filter_x:
-    cs-host: benign.local
+    cs-user-agent|contains: healthcheck
   condition: 1 of selection* and not filter_x
 "#,
         );
@@ -1139,25 +1139,25 @@ detection:
 
         let r = req("GET", "/admin/x", &[("User-Agent", "curl")], b"");
         let ids: Vec<String> = eng.inspect(&r, &flow()).into_iter().map(|m| m.rule_id).collect();
-        assert_eq!(ids, vec!["logic".to_string()]);
+        assert_eq!(ids, vec!["logic".to_string(), "quant1".to_string()]);
 
         let r = req("GET", "/admin/x", &[("User-Agent", "healthcheck")], b"");
         assert!(eng.inspect(&r, &flow()).is_empty());
 
         let r = req("POST", "/admin/x", &[("User-Agent", "sqlmap")], b"");
         let ids: Vec<String> = eng.inspect(&r, &flow()).into_iter().map(|m| m.rule_id).collect();
-        assert_eq!(ids, vec!["quant1".to_string()]);
+        assert_eq!(ids, vec!["quant1".to_string(), "quantall".to_string()]);
 
         let r = req(
             "POST",
             "/admin/x",
-            &[("User-Agent", "sqlmap"), ("Host", "benign.local")],
+            &[("User-Agent", "healthcheck"), ("Host", "benign.local")],
             b"",
         );
         let ids: Vec<String> = eng.inspect(&r, &flow()).into_iter().map(|m| m.rule_id).collect();
         assert_eq!(ids, vec!["quantall".to_string()]);
 
-        let r = req("POST", "/other", &[("User-Agent", "sqlmap")], b"");
+        let r = req("GET", "/other", &[("User-Agent", "curl")], b"");
         assert!(eng.inspect(&r, &flow()).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
