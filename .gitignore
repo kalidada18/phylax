@@ -22,3 +22,7 @@ Thumbs.db
 # Secrets
 .env
 .env.*
+
+# Local working docs
+CLAUDE.md
+design.md
