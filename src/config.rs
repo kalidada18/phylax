@@ -51,6 +51,8 @@ pub struct HttpConfig {
     pub max_header_size_bytes: usize,
     pub max_uri_length_bytes: usize,
     pub max_body_inspect_bytes: usize,
+    pub max_decompression_ratio: usize,
+    pub max_decompressed_bytes: usize,
 }
 
 impl Default for HttpConfig {
@@ -60,6 +62,8 @@ impl Default for HttpConfig {
             max_header_size_bytes: 8192,
             max_uri_length_bytes: 8192,
             max_body_inspect_bytes: 131_072,
+            max_decompression_ratio: 100,
+            max_decompressed_bytes: 1_048_576,
         }
     }
 }
@@ -232,6 +236,12 @@ impl Config {
         }
         if self.flow.max_stream_bytes < 1024 {
             errors.push("flow.max_stream_bytes must be >= 1024".to_string());
+        }
+        if self.http.max_decompression_ratio == 0 {
+            errors.push("http.max_decompression_ratio must be >= 1".to_string());
+        }
+        if self.http.max_decompressed_bytes == 0 {
+            errors.push("http.max_decompressed_bytes must be >= 1".to_string());
         }
         if !(1..=4).contains(&self.web.crs.paranoia_level) {
             errors.push("web.crs.paranoia_level must be 1..=4".to_string());

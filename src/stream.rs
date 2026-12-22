@@ -1,7 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use crate::http::{self, HttpLimits, HttpRequest, ParseOutcome, ValidationIssue};
+use crate::http::{
+    self, HttpLimits, HttpRequest, HttpResponse, ParseOutcome, ResponseOutcome, ValidationIssue,
+};
 use crate::packet::FlowKey;
 use crate::tls::{self, TlsHandshake};
 
@@ -9,6 +12,7 @@ pub enum MessageResult {
     Request(HttpRequest),
     Invalid(ValidationIssue),
     Tls(TlsHandshake),
+    Response { key: FlowKey, req: Option<HttpRequest>, resp: HttpResponse },
 }
 
 pub struct TrackedMessage {
@@ -20,8 +24,21 @@ pub struct TrackedMessage {
 enum Proto {
     Undecided,
     Http,
+    HttpResponse,
     Tls,
     H2,
+}
+
+type ConnId = (IpAddr, u16, IpAddr, u16, u8);
+
+fn conn_id(k: &FlowKey) -> ConnId {
+    let a = (k.src, k.sport);
+    let b = (k.dst, k.dport);
+    if a <= b {
+        (a.0, a.1, b.0, b.1, k.proto)
+    } else {
+        (b.0, b.1, a.0, a.1, k.proto)
+    }
 }
 
 struct Conn {
@@ -43,11 +60,18 @@ pub struct ConnectionTracker {
     max_stream_bytes: usize,
     idle: Duration,
     conns: HashMap<FlowKey, Conn>,
+    pending: HashMap<ConnId, VecDeque<(Instant, FlowKey, HttpRequest)>>,
 }
 
 impl ConnectionTracker {
     pub fn new(limits: HttpLimits, max_stream_bytes: usize, idle: Duration) -> Self {
-        ConnectionTracker { limits, max_stream_bytes, idle, conns: HashMap::new() }
+        ConnectionTracker {
+            limits,
+            max_stream_bytes,
+            idle,
+            conns: HashMap::new(),
+            pending: HashMap::new(),
+        }
     }
 
     /// Feed one TCP packet's payload for a directional flow key. Returns completed HTTP requests,
@@ -146,7 +170,9 @@ impl ConnectionTracker {
                     // Partial h2c preface: wait for more bytes.
                     break;
                 } else if let Some(nl) = conn.buf.iter().position(|&b| b == b'\n') {
-                    if looks_like_http(&conn.buf[..nl]) {
+                    if http::looks_like_http_response(&conn.buf[..=nl]) {
+                        conn.proto = Proto::HttpResponse;
+                    } else if looks_like_http(&conn.buf[..nl]) {
                         conn.proto = Proto::Http;
                     } else {
                         remove = true;
@@ -168,6 +194,12 @@ impl ConnectionTracker {
                         }
                         conn.buf.drain(..n);
                         conn.last = Instant::now();
+                        let cid = conn_id(key);
+                        let q = self.pending.entry(cid).or_insert_with(VecDeque::new);
+                        if q.len() >= 32 {
+                            q.pop_front();
+                        }
+                        q.push_back((Instant::now(), *key, req.clone()));
                         out.push(TrackedMessage { key: *key, result: MessageResult::Request(req) });
                     }
                     ParseOutcome::Close { issue } => {
@@ -179,6 +211,43 @@ impl ConnectionTracker {
                         break;
                     }
                     ParseOutcome::NeedMore => break,
+                },
+                Proto::HttpResponse => match http::parse_response(&conn.buf, &self.limits) {
+                    ResponseOutcome::Complete { resp, consumed } => {
+                        let n = consumed.min(conn.buf.len());
+                        if n == 0 {
+                            break;
+                        }
+                        conn.buf.drain(..n);
+                        conn.last = Instant::now();
+                        let cid = conn_id(key);
+                        let (rkey, req) = match self.pending.get_mut(&cid).and_then(|q| q.pop_front()) {
+                            Some((_, rk, req)) => (rk, Some(req)),
+                            None => (
+                                FlowKey {
+                                    src: key.dst,
+                                    dst: key.src,
+                                    sport: key.dport,
+                                    dport: key.sport,
+                                    proto: key.proto,
+                                },
+                                None,
+                            ),
+                        };
+                        out.push(TrackedMessage {
+                            key: rkey,
+                            result: MessageResult::Response { key: rkey, req, resp },
+                        });
+                    }
+                    ResponseOutcome::Close { issue } => {
+                        out.push(TrackedMessage {
+                            key: *key,
+                            result: MessageResult::Invalid(issue),
+                        });
+                        remove = true;
+                        break;
+                    }
+                    ResponseOutcome::NeedMore => break,
                 },
                 Proto::Tls => match tls::parse_handshake(&conn.buf) {
                     Ok(Some(hs)) => {
@@ -231,6 +300,10 @@ impl ConnectionTracker {
         let idle = self.idle;
         let before = self.conns.len();
         self.conns.retain(|_, c| c.last.elapsed() < idle);
+        self.pending.retain(|_, q| {
+            q.retain(|(t, _, _)| t.elapsed() < idle);
+            !q.is_empty()
+        });
         before - self.conns.len()
     }
 }
@@ -280,6 +353,7 @@ mod tests {
             MessageResult::Request(r) => assert_eq!(r.method, "GET"),
             MessageResult::Invalid(_) => panic!("expected request"),
             MessageResult::Tls(_) => panic!("expected request"),
+            MessageResult::Response { .. } => panic!("expected request"),
         }
     }
 
@@ -304,6 +378,7 @@ mod tests {
             MessageResult::Request(r) => assert_eq!(r.uri, "/ab"),
             MessageResult::Invalid(_) => panic!("expected request"),
             MessageResult::Tls(_) => panic!("expected request"),
+            MessageResult::Response { .. } => panic!("expected request"),
         }
     }
 
@@ -398,5 +473,97 @@ mod tests {
         assert!(t.feed(&key, 1000, 0x10, a).is_empty());
         let out = t.feed(&key, 1000 + a.len() as u32, 0x18, b);
         assert_h2_request(&out);
+    }
+
+    fn server_key() -> FlowKey {
+        FlowKey {
+            src: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            dst: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            sport: 80,
+            dport: 40000,
+            proto: 6,
+        }
+    }
+
+    #[test]
+    fn response_pairs_with_request() {
+        let a = tcp_key();
+        let b = server_key();
+        let mut t = tracker();
+        assert!(t.feed(&a, 1000, 0x02, &[]).is_empty());
+        let out = t.feed(&a, 1001, 0x18, b"GET /x HTTP/1.1\r\nHost: h\r\n\r\n");
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].result, MessageResult::Request(_)));
+
+        assert!(t.feed(&b, 500, 0x02, &[]).is_empty());
+        let out = t.feed(&b, 501, 0x18, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        assert_eq!(out.len(), 1);
+        match &out[0].result {
+            MessageResult::Response { key, req, resp } => {
+                assert_eq!(*key, a);
+                let r = req.as_ref().expect("paired request");
+                assert_eq!(r.uri, "/x");
+                assert_eq!(resp.status, 200);
+                assert_eq!(resp.body, b"hello");
+            }
+            _ => panic!("expected Response"),
+        }
+    }
+
+    #[test]
+    fn pipelined_requests_pair_fifo() {
+        let a = tcp_key();
+        let b = server_key();
+        let mut t = tracker();
+        let reqs = b"GET /one HTTP/1.1\r\nHost: h\r\n\r\nGET /two HTTP/1.1\r\nHost: h\r\n\r\n";
+        let out = t.feed(&a, 1000, 0x18, reqs);
+        assert_eq!(out.len(), 2);
+        for m in &out {
+            assert!(matches!(m.result, MessageResult::Request(_)));
+        }
+
+        let resps = b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\nHTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+        let out = t.feed(&b, 500, 0x18, resps);
+        assert_eq!(out.len(), 2);
+        let got: Vec<(String, u16)> = out
+            .iter()
+            .map(|m| match &m.result {
+                MessageResult::Response { key, req, resp } => {
+                    assert_eq!(*key, a);
+                    (req.as_ref().expect("paired request").uri.clone(), resp.status)
+                }
+                _ => panic!("expected Response"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![("/one".to_string(), 201), ("/two".to_string(), 202)]
+        );
+    }
+
+    #[test]
+    fn response_without_request_uses_reverse_key() {
+        let a = tcp_key();
+        let b = server_key();
+        let mut t = tracker();
+        let out = t.feed(&b, 500, 0x18, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(out.len(), 1);
+        match &out[0].result {
+            MessageResult::Response { key, req, resp } => {
+                assert!(req.is_none());
+                assert_eq!(*key, a);
+                assert_eq!(resp.status, 200);
+            }
+            _ => panic!("expected Response"),
+        }
+    }
+
+    #[test]
+    fn response_http_status_does_not_get_parsed_as_request() {
+        let b = server_key();
+        let mut t = tracker();
+        let out = t.feed(&b, 500, 0x18, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].result, MessageResult::Response { .. }));
     }
 }

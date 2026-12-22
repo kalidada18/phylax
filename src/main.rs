@@ -1,7 +1,9 @@
 mod admin;
 mod anomaly;
+mod body;
 mod capture;
 mod config;
+mod content;
 mod dns;
 mod engine;
 mod event;
@@ -37,7 +39,7 @@ use config::Config;
 use dns::{parse_dns, qtype_name, DnsEvent};
 use engine::WebEngine;
 use event::{now_ms, Event, EventSink, Severity};
-use http::{validate_request, HttpLimits, HttpRequest, ValidationIssue};
+use http::{validate_request, HttpLimits, HttpRequest, HttpResponse, ValidationIssue};
 use ioc::IocSet;
 use packet::{parse_frame, FlowKey, PacketInfo};
 use response::{BlockBackend, NftBackend, ResponseOrchestrator};
@@ -223,12 +225,19 @@ fn maybe_block(shared: &Shared, key: &FlowKey, severity: Severity, category: &st
     }
 }
 
-fn maybe_scan_yara(shared: &Shared, key: &FlowKey, req: &HttpRequest, escalated: bool) {
+fn scan_yara_body(
+    shared: &Shared,
+    key: &FlowKey,
+    method: Option<&str>,
+    uri: Option<&str>,
+    body: &[u8],
+    escalated: bool,
+) {
     let yara_mutex = match &shared.yara {
         Some(y) => y,
         None => return,
     };
-    if req.body.is_empty() {
+    if body.is_empty() {
         return;
     }
     let should_scan = match shared.cfg.yara.mode.as_str() {
@@ -240,7 +249,7 @@ fn maybe_scan_yara(shared: &Shared, key: &FlowKey, req: &HttpRequest, escalated:
     }
     let hits = {
         let mut y = yara_mutex.lock().unwrap();
-        y.scan(&req.body)
+        y.scan(body)
     };
     for hit in hits {
         shared.counters.inc_yara_hits();
@@ -248,12 +257,16 @@ fn maybe_scan_yara(shared: &Shared, key: &FlowKey, req: &HttpRequest, escalated:
         ev.severity = Severity::High;
         ev.category = "payload".to_string();
         ev.source_engine = "yara".to_string();
-        ev.http_method = Some(req.method.clone());
-        ev.http_uri = Some(req.uri.clone());
+        ev.http_method = method.map(str::to_string);
+        ev.http_uri = uri.map(str::to_string);
         ev.signature_id = hit.rule.clone();
         ev.signature_name = format!("YARA rule matched: {}", hit.rule);
         emit(shared, ev);
     }
+}
+
+fn maybe_scan_yara(shared: &Shared, key: &FlowKey, req: &HttpRequest, escalated: bool) {
+    scan_yara_body(shared, key, Some(&req.method), Some(&req.uri), &req.body, escalated);
 }
 
 fn handle_messages(shared: &Shared, msgs: Vec<TrackedMessage>) {
@@ -320,6 +333,9 @@ fn handle_messages(shared: &Shared, msgs: Vec<TrackedMessage>) {
                 maybe_scan_yara(shared, &key, &req, escalated);
             }
             MessageResult::Tls(hs) => handle_tls(shared, &key, hs),
+            MessageResult::Response { key, req, resp } => {
+                handle_response(shared, &key, req.as_ref(), &resp)
+            }
         }
     }
 }
@@ -345,6 +361,74 @@ fn emit_sigma_matches(
         ev.mitre_technique = m.mitre_technique;
         emit(shared, ev);
         maybe_block(shared, key, m.severity, "sigma");
+    }
+}
+
+fn handle_response(shared: &Shared, key: &FlowKey, req: Option<&HttpRequest>, resp: &HttpResponse) {
+    let mut outbound_attack = false;
+    if shared.cfg.web.crs.enabled {
+        if let Some(r) = req {
+            let eng = shared.engine.read().unwrap().clone();
+            let verdict = eng.inspect_response(r, resp);
+            if verdict.attack {
+                outbound_attack = true;
+                for m in &verdict.matches {
+                    shared.counters.inc_crs_hits();
+                    let mut ev = base_event(key);
+                    ev.severity = m.severity;
+                    ev.category = "web_attack".to_string();
+                    ev.source_engine = "crs-lite".to_string();
+                    ev.http_method = Some(r.method.clone());
+                    ev.http_uri = Some(r.uri.clone());
+                    ev.http_status = Some(resp.status);
+                    ev.signature_id = m.rule_id.to_string();
+                    ev.signature_name = format!("{} [{}]", m.message, m.target);
+                    emit(shared, ev);
+                    maybe_block(shared, key, m.severity, "web_attack");
+                }
+            }
+        }
+    }
+
+    if let Some(s) = shared.sigma.lock().unwrap().as_mut() {
+        let mut fields = HashMap::new();
+        fields.insert("sc-status".to_string(), resp.status.to_string());
+        fields.insert("status".to_string(), resp.status.to_string());
+        if let Some(r) = req {
+            fields.insert("cs-method".to_string(), r.method.clone());
+            fields.insert("method".to_string(), r.method.clone());
+            fields.insert("cs-uri-stem".to_string(), r.path.clone());
+            fields.insert("cs-uri-query".to_string(), r.query.clone());
+            fields.insert("cs-uri".to_string(), r.uri.clone());
+            fields.insert("url".to_string(), r.uri.clone());
+            for (n, v) in &r.headers {
+                if n.eq_ignore_ascii_case("host") {
+                    fields.insert("cs-host".to_string(), v.clone());
+                    fields.insert("host".to_string(), v.clone());
+                }
+            }
+        }
+        for (n, v) in &resp.headers {
+            let l = n.to_ascii_lowercase();
+            fields.insert(l.clone(), v.clone());
+            fields.insert(format!("sc-{}", l), v.clone());
+        }
+        fields.insert("src_ip".to_string(), key.src.to_string());
+        fields.insert("dst_ip".to_string(), key.dst.to_string());
+        fields.insert("c-port".to_string(), key.sport.to_string());
+        fields.insert("s-port".to_string(), key.dport.to_string());
+        fields.insert("protocol".to_string(), "tcp".to_string());
+        let matches = s.inspect_fields(&fields);
+        emit_sigma_matches(shared, key, req, matches);
+    }
+
+    {
+        let mut a = shared.anomaly.lock().unwrap();
+        a.on_response_status(key.src, resp.status);
+    }
+
+    if let Some(r) = req {
+        scan_yara_body(shared, key, Some(&r.method), Some(&r.uri), &resp.body, outbound_attack);
     }
 }
 
@@ -508,18 +592,6 @@ fn check_ioc(shared: &Shared, key: &FlowKey) {
     }
 }
 
-fn sniff_status(payload: &[u8]) -> Option<u16> {
-    if !payload.starts_with(b"HTTP/1.") {
-        return None;
-    }
-    let sp = payload.iter().position(|&b| b == b' ')?;
-    let rest = payload.get(sp + 1..sp + 4)?;
-    if !rest.iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((rest[0] - b'0') as u16 * 100 + (rest[1] - b'0') as u16 * 10 + (rest[2] - b'0') as u16)
-}
-
 fn finish_flow(shared: &Shared, key: FlowKey, f: FlowStats) {
     emit_flow(&key, &f);
     let duration_ms = f.last.duration_since(f.first).as_millis();
@@ -568,10 +640,6 @@ fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
                     }
                 }
                 if let Some(seq) = pkt.tcp_seq {
-                    if let Some(status) = sniff_status(pkt.payload) {
-                        let mut a = shared.anomaly.lock().unwrap();
-                        a.on_response_status(pkt.key.dst, status);
-                    }
                     let msgs = tracker.feed(&pkt.key, seq, pkt.tcp_flags, pkt.payload);
                     if !msgs.is_empty() {
                         handle_messages(&shared, msgs);
@@ -832,6 +900,8 @@ fn main() {
         max_header_bytes: cfg.http.max_header_size_bytes,
         max_uri_bytes: cfg.http.max_uri_length_bytes,
         max_body_bytes: cfg.http.max_body_inspect_bytes,
+        max_decompression_ratio: cfg.http.max_decompression_ratio,
+        max_decompressed_bytes: cfg.http.max_decompressed_bytes,
     };
 
     let shared = Arc::new(Shared {
@@ -968,13 +1038,4 @@ mod tests {
         assert!(t.flows.contains_key(&key(443)));
     }
 
-    #[test]
-    fn sniff_status_parses_responses() {
-        assert_eq!(sniff_status(b"HTTP/1.1 404 Not Found\r\n"), Some(404));
-        assert_eq!(sniff_status(b"HTTP/1.1 200 OK\r\n"), Some(200));
-        assert_eq!(sniff_status(b"HTTP/1.0 403 Forbidden\r\n"), Some(403));
-        assert_eq!(sniff_status(b"hello"), None);
-        assert_eq!(sniff_status(b"HTTP/1.1 abc"), None);
-        assert_eq!(sniff_status(b"HTTP/1.1 20"), None);
-    }
 }

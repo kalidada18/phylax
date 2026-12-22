@@ -3,10 +3,11 @@ use std::path::Path;
 
 use crate::config::CrsConfig;
 use crate::event::Severity;
-use crate::http::HttpRequest;
+use crate::http::{HttpRequest, HttpResponse};
 use crate::rules::RuleSet;
 
 const DEFAULT_THRESHOLD: i32 = 5;
+const DEFAULT_OUTBOUND_THRESHOLD: i32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleMatch {
@@ -14,8 +15,9 @@ pub struct RuleMatch {
     pub message: String,
     pub severity: Severity,
     pub score: i32,
-    // "REQUEST_URI", "ARGS", "REQUEST_HEADERS", "REQUEST_BODY", "REQUEST_METHOD",
-    // "REQUEST_LINE", or "ARGS:<name>" / "REQUEST_HEADERS:<name>" with a selector.
+    // "REQUEST_URI", "ARGS", "REQUEST_COOKIES", "FILES", "REQUEST_HEADERS",
+    // "REQUEST_BODY", "REQUEST_METHOD", "REQUEST_LINE", "RESPONSE_HEADERS",
+    // "RESPONSE_BODY", "RESPONSE_STATUS", or "<VAR>:<name>" with a selector.
     pub target: String,
 }
 
@@ -40,6 +42,7 @@ pub struct WebEngine {
     rules: RuleSet,
     shadow: Option<RuleSet>,
     threshold: i32,
+    outbound_threshold: i32,
     paranoia_level: u8,
 }
 
@@ -53,6 +56,7 @@ impl WebEngine {
             rules: RuleSet::builtin(),
             shadow: None,
             threshold,
+            outbound_threshold: DEFAULT_OUTBOUND_THRESHOLD,
             paranoia_level: 1,
         }
     }
@@ -64,6 +68,7 @@ impl WebEngine {
     pub fn from_config(cfg: &CrsConfig) -> Result<Self, String> {
         let paranoia_level = cfg.paranoia_level.clamp(1, 4);
         let threshold = cfg.inbound_threshold;
+        let outbound_threshold = cfg.outbound_threshold;
 
         let rules = if cfg.rule_pack.trim().is_empty() {
             RuleSet::builtin()
@@ -95,6 +100,7 @@ impl WebEngine {
             rules,
             shadow,
             threshold,
+            outbound_threshold,
             paranoia_level,
         })
     }
@@ -107,6 +113,17 @@ impl WebEngine {
             score,
             threshold: self.threshold,
             attack: score >= self.threshold,
+        }
+    }
+
+    pub fn inspect_response(&self, req: &HttpRequest, resp: &HttpResponse) -> Verdict {
+        let matches = self.rules.inspect_outbound(req, resp);
+        let score: i32 = matches.iter().map(|m| m.score).sum();
+        Verdict {
+            matches,
+            score,
+            threshold: self.outbound_threshold,
+            attack: score >= self.outbound_threshold,
         }
     }
 
@@ -150,7 +167,6 @@ pub(crate) fn build_targets(req: &HttpRequest) -> Vec<Target> {
         push_target(&mut out, &mut seen, "ARGS", Some(key), url_decode(v));
     }
 
-    let mut form_body = false;
     for (name, value) in &req.headers {
         push_target(
             &mut out,
@@ -159,25 +175,49 @@ pub(crate) fn build_targets(req: &HttpRequest) -> Vec<Target> {
             Some(name.clone()),
             value.clone(),
         );
-        if name.eq_ignore_ascii_case("content-type")
-            && value.to_ascii_lowercase().contains("application/x-www-form-urlencoded")
-        {
-            form_body = true;
-        }
     }
 
     if !req.body.is_empty() {
         let body = String::from_utf8_lossy(&req.body).into_owned();
-        push_target(&mut out, &mut seen, "REQUEST_BODY", None, body.clone());
-        if form_body {
-            for pair in body.split('&').filter(|p| !p.is_empty()) {
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                let key = url_decode(k);
-                push_target(&mut out, &mut seen, "ARGS", Some(key), url_decode(v));
-            }
-        }
+        push_target(&mut out, &mut seen, "REQUEST_BODY", None, body);
     }
 
+    // Body-derived targets: form/JSON ARGS, REQUEST_COOKIES, multipart FILES.
+    for f in crate::body::extract_fields(req) {
+        push_target(&mut out, &mut seen, f.label, f.name, f.raw);
+    }
+
+    out
+}
+
+pub(crate) fn build_response_targets(resp: &HttpResponse) -> Vec<Target> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (name, value) in &resp.headers {
+        push_target(
+            &mut out,
+            &mut seen,
+            "RESPONSE_HEADERS",
+            Some(name.clone()),
+            value.clone(),
+        );
+    }
+    if !resp.body.is_empty() {
+        push_target(
+            &mut out,
+            &mut seen,
+            "RESPONSE_BODY",
+            None,
+            String::from_utf8_lossy(&resp.body).into_owned(),
+        );
+    }
+    push_target(
+        &mut out,
+        &mut seen,
+        "RESPONSE_STATUS",
+        None,
+        resp.status.to_string(),
+    );
     out
 }
 
@@ -575,6 +615,142 @@ mod tests {
         let v2 = engine.inspect(&sql);
         assert!(v2.attack);
         assert!(engine.inspect_shadow(&sql).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn resp(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            version: "HTTP/1.1".to_string(),
+            status,
+            reason: "OK".to_string(),
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            body: body.to_vec(),
+            body_truncated: false,
+        }
+    }
+
+    #[test]
+    fn json_body_sqli_rule_matches() {
+        let path = temp_conf(
+            "json",
+            "SecRule ARGS \"@detectSQLi\" \"id:950001,msg:'json sqli',severity:'CRITICAL'\"\n",
+        );
+        let mut cfg = CrsConfig::default();
+        cfg.rule_pack = path.to_string_lossy().into_owned();
+        let engine = WebEngine::from_config(&cfg).unwrap();
+        let req = HttpRequest {
+            method: "POST".to_string(),
+            uri: "/api".to_string(),
+            path: "/api".to_string(),
+            query: String::new(),
+            version: "HTTP/1.1".to_string(),
+            headers: vec![
+                ("Host".to_string(), "example.com".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: br#"{"id":"1' OR '1'='1"}"#.to_vec(),
+            body_truncated: false,
+        };
+        let v = engine.inspect(&req);
+        assert!(v.attack, "matches: {:?}", v.matches);
+        assert!(has_rule(&v, 950001));
+        let clean = HttpRequest {
+            body: br#"{"id":"42"}"#.to_vec(),
+            ..req
+        };
+        let v = engine.inspect(&clean);
+        assert!(!v.attack, "matches: {:?}", v.matches);
+        assert!(v.matches.is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn cookie_rule_matches_cookie_header() {
+        let path = temp_conf(
+            "cookie",
+            "SecRule REQUEST_COOKIES \"@contains evil\" \"id:950002,msg:'evil cookie',severity:'CRITICAL'\"\n",
+        );
+        let mut cfg = CrsConfig::default();
+        cfg.rule_pack = path.to_string_lossy().into_owned();
+        let engine = WebEngine::from_config(&cfg).unwrap();
+        let mut req = get("/", "");
+        req.headers
+            .push(("Cookie".to_string(), "session=evil".to_string()));
+        let v = engine.inspect(&req);
+        assert!(v.attack, "matches: {:?}", v.matches);
+        assert!(has_rule(&v, 950002));
+        let mut clean = get("/", "");
+        clean
+            .headers
+            .push(("Cookie".to_string(), "session=good".to_string()));
+        assert!(!engine.inspect(&clean).attack);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn response_rules_match_by_phase_and_target() {
+        let conf = r#"
+SecRule RESPONSE_BODY "@contains leak" "id:960001,msg:'resp leak',severity:'CRITICAL',phase:4"
+SecRule RESPONSE_HEADERS:x-test "@contains secret" "id:960002,msg:'resp hdr',severity:'CRITICAL',phase:3"
+SecRule RESPONSE_STATUS "@eq 500" "id:960003,msg:'resp 500',severity:'WARNING',phase:4"
+SecRule RESPONSE_BODY "@contains leak" "id:960004,msg:'default phase leak',severity:'CRITICAL'"
+SecRule ARGS "@contains leak" "id:960005,msg:'req phase',severity:'CRITICAL',phase:2"
+SecRule ARGS "@contains leak" "id:960006,msg:'outbound args',severity:'CRITICAL',phase:4"
+"#;
+        let path = temp_conf("response", conf);
+        let mut cfg = CrsConfig::default();
+        cfg.rule_pack = path.to_string_lossy().into_owned();
+        let engine = WebEngine::from_config(&cfg).unwrap();
+
+        let req = get("/?q=leak", "q=leak");
+        let r = resp(500, &[("X-Test", "top secret")], b"password leak");
+
+        let v = engine.inspect_response(&req, &r);
+        assert!(has_rule(&v, 960001));
+        assert!(has_rule(&v, 960002));
+        assert!(has_rule(&v, 960003));
+        assert!(has_rule(&v, 960006));
+        assert!(!has_rule(&v, 960004), "phase 2 rule must not fire outbound");
+        assert!(!has_rule(&v, 960005), "phase 2 rule must not fire outbound");
+        assert_eq!(v.threshold, 4);
+        assert!(v.attack);
+        let body = v.matches.iter().find(|m| m.rule_id == 960001).unwrap();
+        assert_eq!(body.target, "RESPONSE_BODY");
+        let hdr = v.matches.iter().find(|m| m.rule_id == 960002).unwrap();
+        assert_eq!(hdr.target, "RESPONSE_HEADERS:X-Test");
+        let status = v.matches.iter().find(|m| m.rule_id == 960003).unwrap();
+        assert_eq!(status.target, "RESPONSE_STATUS");
+
+        // Inbound inspect excludes phase 3/4 rules.
+        let inbound = engine.inspect(&req);
+        assert!(has_rule(&inbound, 960005));
+        assert!(!has_rule(&inbound, 960006));
+
+        // Case-insensitive header selector: lowercase header name matches x-test.
+        let r2 = resp(200, &[("x-test", "top secret")], b"clean");
+        let v2 = engine.inspect_response(&req, &r2);
+        assert!(has_rule(&v2, 960002));
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn outbound_attack_requires_outbound_threshold() {
+        let path = temp_conf(
+            "outbound-threshold",
+            "SecRule RESPONSE_BODY \"@contains leak\" \"id:961001,msg:'warn leak',severity:'WARNING',phase:4\"\n",
+        );
+        let mut cfg = CrsConfig::default();
+        cfg.rule_pack = path.to_string_lossy().into_owned();
+        let engine = WebEngine::from_config(&cfg).unwrap();
+        let v = engine.inspect_response(&get("/", ""), &resp(200, &[], b"leak"));
+        assert!(has_rule(&v, 961001));
+        assert_eq!(v.score, 3);
+        assert_eq!(v.threshold, 4);
+        assert!(!v.attack);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

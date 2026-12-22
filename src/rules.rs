@@ -3,9 +3,10 @@
 //! ponytail: supports the ModSecurity/CRS subset that maps onto the existing
 //! target model: SecRule with @rx/@contains/@eq/@within/@beginsWith/@endsWith/
 //! @pm/@detectSQLi/@detectXSS/@unconditionalMatch, transforms, chains, PL
-//! tags, and tx.anomaly_score setvars. Phases are accepted but not enforced
-//! (all rules run on the request); captures/TX vars/collections beyond the
-//! listed targets are unsupported and their rules are skipped with a warning.
+//! tags, and tx.anomaly_score setvars. Phases 1/2 run inbound (`inspect`),
+//! phases 3/4 run outbound (`inspect_outbound`); phase 5 is ignored. Captures/
+//! TX vars/collections beyond the listed targets are unsupported and their
+//! rules are skipped with a warning.
 
 use std::collections::HashSet;
 use std::fs;
@@ -14,11 +15,11 @@ use std::path::{Path, PathBuf};
 use regex::{Regex, RegexBuilder};
 
 use crate::engine::{
-    build_targets, compress_whitespace, hex_val, html_entity_decode, remove_nulls, url_decode,
-    RuleMatch, Target,
+    build_response_targets, build_targets, compress_whitespace, hex_val, html_entity_decode,
+    remove_nulls, url_decode, RuleMatch, Target,
 };
 use crate::event::Severity;
-use crate::http::HttpRequest;
+use crate::http::{HttpRequest, HttpResponse};
 
 const REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -49,6 +50,7 @@ pub struct Rule {
     msg: String,
     severity: Severity,
     score: i32,
+    phase: u8,
     conds: Vec<RuleCond>,
 }
 
@@ -64,22 +66,30 @@ pub struct RuleCond {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Var {
     Args,
+    RequestCookies,
     RequestUri,
     RequestHeaders,
     RequestBody,
     RequestMethod,
     RequestLine,
+    ResponseHeaders,
+    ResponseBody,
+    ResponseStatus,
 }
 
 impl Var {
     fn label(self) -> &'static str {
         match self {
             Var::Args => "ARGS",
+            Var::RequestCookies => "REQUEST_COOKIES",
             Var::RequestUri => "REQUEST_URI",
             Var::RequestHeaders => "REQUEST_HEADERS",
             Var::RequestBody => "REQUEST_BODY",
             Var::RequestMethod => "REQUEST_METHOD",
             Var::RequestLine => "REQUEST_LINE",
+            Var::ResponseHeaders => "RESPONSE_HEADERS",
+            Var::ResponseBody => "RESPONSE_BODY",
+            Var::ResponseStatus => "RESPONSE_STATUS",
         }
     }
 }
@@ -158,7 +168,11 @@ impl VarSpec {
             None => true,
             Some(sel) => match &t.name {
                 // HTTP header names are case-insensitive; ARGS names are exact.
-                Some(n) if self.var == Var::RequestHeaders => n.eq_ignore_ascii_case(sel),
+                Some(n)
+                    if matches!(self.var, Var::RequestHeaders | Var::ResponseHeaders) =>
+                {
+                    n.eq_ignore_ascii_case(sel)
+                }
                 Some(n) => n == sel,
                 None => false,
             },
@@ -343,12 +357,28 @@ impl RuleSet {
         Ok((RuleSet { rules }, stats))
     }
 
+    /// Inbound rules only: phases 1 and 2.
     pub fn inspect(&self, req: &HttpRequest) -> Vec<RuleMatch> {
         let targets = build_targets(req);
+        self.match_rules(&targets, |phase| phase <= 2)
+    }
+
+    /// Outbound rules only: phases 3 and 4. Request targets are included so
+    /// rules can still reference REQUEST_URI/ARGS alongside response targets.
+    pub fn inspect_outbound(&self, req: &HttpRequest, resp: &HttpResponse) -> Vec<RuleMatch> {
+        let mut targets = build_targets(req);
+        targets.extend(build_response_targets(resp));
+        self.match_rules(&targets, |phase| phase == 3 || phase == 4)
+    }
+
+    fn match_rules<F: Fn(u8) -> bool>(&self, targets: &[Target], include: F) -> Vec<RuleMatch> {
         let mut matches = Vec::new();
         let mut seen: HashSet<(u32, String)> = HashSet::new();
         for rule in &self.rules {
-            for target in rule.matched_targets(&targets) {
+            if !include(rule.phase) {
+                continue;
+            }
+            for target in rule.matched_targets(targets) {
                 if seen.insert((rule.id, target.clone())) {
                     matches.push(RuleMatch {
                         rule_id: rule.id,
@@ -393,6 +423,7 @@ fn builtin_rule(id: u32, msg: &str, severity: Severity, score: i32, pattern: &st
         msg: msg.to_string(),
         severity,
         score,
+        phase: 2,
         conds: vec![cond],
     }
 }
@@ -636,15 +667,22 @@ fn parse_vars(spec: &str) -> Result<Vec<VarSpec>, String> {
         };
         let var = match name_part.to_ascii_uppercase().as_str() {
             "ARGS" | "ARGS_GET" | "ARGS_POST" => Var::Args,
+            "REQUEST_COOKIES" => Var::RequestCookies,
             "REQUEST_URI" => Var::RequestUri,
             "REQUEST_HEADERS" => Var::RequestHeaders,
             "REQUEST_BODY" => Var::RequestBody,
             "REQUEST_METHOD" => Var::RequestMethod,
             "REQUEST_LINE" => Var::RequestLine,
+            "RESPONSE_HEADERS" => Var::ResponseHeaders,
+            "RESPONSE_BODY" => Var::ResponseBody,
+            "RESPONSE_STATUS" => Var::ResponseStatus,
             other => return Err(format!("unsupported variable {}", other)),
         };
         if let Some(sel) = &selector {
-            if !matches!(var, Var::Args | Var::RequestHeaders) {
+            if !matches!(
+                var,
+                Var::Args | Var::RequestCookies | Var::RequestHeaders | Var::ResponseHeaders
+            ) {
                 return Err(format!("selector not supported for {}", name_part));
             }
             if sel.is_empty() {
@@ -748,6 +786,7 @@ struct ParsedActions {
     transforms: Vec<Transform>,
     chain: bool,
     skip_pl: bool,
+    phase: u8,
 }
 
 fn parse_actions(raw: &str, paranoia_level: u8) -> Result<ParsedActions, String> {
@@ -759,6 +798,7 @@ fn parse_actions(raw: &str, paranoia_level: u8) -> Result<ParsedActions, String>
         transforms: Vec::new(),
         chain: false,
         skip_pl: false,
+        phase: 2,
     };
     let whole = strip_outer_quotes(raw.trim()).unwrap_or_else(|| raw.trim().to_string());
     for part in split_actions(&whole) {
@@ -794,8 +834,14 @@ fn parse_actions(raw: &str, paranoia_level: u8) -> Result<ParsedActions, String>
                 out.transforms.push(tr);
             }
             "chain" => out.chain = true,
-            // ponytail: phase accepted but not enforced; all rules run on the request.
-            "phase" => {}
+            "phase" => {
+                out.phase = val
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+                    .map(|p| p.clamp(1, 5))
+                    .unwrap_or(2);
+            }
             "paranoia-level" => {
                 if let Ok(n) = val.parse::<u8>() {
                     if (1..=4).contains(&n) && n > paranoia_level {
@@ -995,6 +1041,7 @@ fn parse_into(
                         msg,
                         severity,
                         score,
+                        phase: actions.phase,
                         conds: vec![cond],
                     };
                     if actions.chain {
@@ -1213,7 +1260,7 @@ SecRule ARGS "@contains sevtest" "id:1047,msg:'setvar num',setvar:'tx.anomaly_sc
 SecRule ARGS
 SecRule ARGS "@rx (?=lookahead)foo" "id:1050,msg:'bad regex'"
 SecRule ARGS "@contains x" "id:1051,msg:'bad transform',t:notARealTransform"
-SecRule REQUEST_COOKIES "@contains x" "id:1052,msg:'unsupported var'"
+SecRule REQUEST_FILENAME "@contains x" "id:1052,msg:'unsupported var'"
 SecRule ARGS "@contains ok" "id:1053,msg:'good'"
 "#;
         let (rs, stats) = load_text(conf, 1);

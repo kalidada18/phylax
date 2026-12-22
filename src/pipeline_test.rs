@@ -105,6 +105,7 @@ fn parse_one(raw: &[u8]) -> (FlowKey, HttpRequest) {
         MessageResult::Request(req) => (msg.key, req),
         MessageResult::Invalid(issue) => panic!("expected request, got issue {}", issue.id),
         MessageResult::Tls(_) => panic!("expected request, got TLS"),
+        MessageResult::Response { .. } => panic!("expected request, got response"),
     }
 }
 
@@ -135,6 +136,7 @@ fn http_sqli_frame_flags_web_attack() {
         MessageResult::Request(r) => r.clone(),
         MessageResult::Invalid(issue) => panic!("expected request, got issue {}", issue.id),
         MessageResult::Tls(_) => panic!("expected request, got TLS"),
+        MessageResult::Response { .. } => panic!("expected request, got response"),
     };
 
     let verdict = WebEngine::new().inspect(&req);
@@ -169,6 +171,7 @@ fn protocol_abuse_duplicate_content_length() {
         MessageResult::Invalid(issue) => assert_eq!(issue.id, 920150),
         MessageResult::Request(_) => panic!("expected Invalid(920150), got Request"),
         MessageResult::Tls(_) => panic!("expected Invalid(920150), got TLS"),
+        MessageResult::Response { .. } => panic!("expected Invalid(920150), got response"),
     }
 }
 
@@ -227,6 +230,7 @@ fn pipelined_requests_both_parsed() {
             MessageResult::Request(r) => attacks.push(engine.inspect(r).attack),
             MessageResult::Invalid(issue) => panic!("unexpected issue {}", issue.id),
             MessageResult::Tls(_) => panic!("unexpected TLS message"),
+            MessageResult::Response { .. } => panic!("unexpected response message"),
         }
     }
     assert_eq!(attacks, vec![true, false]);
@@ -283,6 +287,7 @@ fn vlan_and_ipv6_frames_parse() {
         MessageResult::Request(r) => assert!(WebEngine::new().inspect(r).attack),
         MessageResult::Invalid(issue) => panic!("expected request, got issue {}", issue.id),
         MessageResult::Tls(_) => panic!("expected request, got TLS"),
+        MessageResult::Response { .. } => panic!("expected request, got response"),
     }
 
     // IPv6/UDP frame.
