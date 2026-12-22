@@ -53,3 +53,8 @@ listen = "127.0.0.1:9090"
 
 [ioc]
 path = ""
+
+[sigma]
+enabled = true
+rules_dir = "/etc/phylax/sigma"
+per_rule_rate_limit_per_min = 100

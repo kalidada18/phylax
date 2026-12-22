@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="phylax.jpeg" alt="Phylax" width="300">
+  <img src="phylax.png" alt="Phylax" width="240">
 </p>
 
 <p align="center">
@@ -40,6 +40,10 @@ the sensor. Every drop, refusal, and block is counted or audited.
   a shadow pack for tuning before promotion.
 - **Protocol abuse** — malformed request lines, duplicate `Content-Length`,
   `Transfer-Encoding` conflicts, obs-fold, missing Host, method allowlist, size limits.
+- **Sigma rules** — YAML rules (webserver/proxy logsource) evaluated against HTTP
+  requests: selections with `and`/`or`/`not`, `1 of`/`all of` quantifiers, field
+  modifiers (`contains`, `startswith`, `endswith`, `re`, `all`), MITRE tags, and a
+  per-rule match rate limit.
 - **Threat intel** — IP and CIDR indicators with optional MITRE technique tags.
 - **Payloads** — YARA rules (`yara-x`), escalation-only by default.
 - **Behavior** — per-source scanner/fuzzer detection and sampled flow-size anomalies with
@@ -61,7 +65,7 @@ sudo phylax --config phylax.toml eth0 /path/to/ioc.txt
 | `kill -HUP <pid>` | Reload the rule pack |
 
 Output is one JSON object per line on stdout: flow records (`"type":"flow"`) and events
-(`web_attack`, `protocol_abuse`, `ioc`, `payload`, `anomaly`, `response`, `web_shadow`).
+(`web_attack`, `sigma`, `protocol_abuse`, `ioc`, `payload`, `anomaly`, `response`, `web_shadow`).
 
 `--learn` runs without blocking and prints per-rule match counts so you can tune rules on
 real traffic first.

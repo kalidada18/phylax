@@ -49,13 +49,15 @@ thin vertical slices.
 | `src/http.rs` | HTTP/1 request parser + protocol validation issues |
 | `src/rules.rs` | ModSecurity/CRS-subset `.conf` loader: SecRule/chains/vars/transforms/operators/paranoia/anomaly scoring |
 | `src/engine.rs` | `WebEngine`: targets, normalization, built-in pack, CRS rules + shadow pack, verdicts |
+| `src/sigma.rs` | Sigma YAML-subset loader/evaluator (webserver HTTP fields, condition expressions, rate limit) |
 | `src/ioc.rs` | IP/CIDR threat-intel set + lookup |
 | `src/yara.rs` | `yara-x` payload scanning (feature `yara`, escalation-only) |
 | `src/anomaly.rs` | Lightweight web-scan detector + sampled flow-size EWMA anomaly with warm-up |
 | `src/event.rs` | Event schema, JSONL serialization, dedupe sink |
 | `src/response.rs` | Response orchestrator safety rails + nftables block backend (`inet phylax` sets) |
 | `src/admin.rs` | Counters + localhost HTTP `/health`, `/ready`, `/metrics` |
-| `src/nft.rs` | (folded into `response.rs`) |
+| `src/pipeline_test.rs` | End-to-end synthetic-frame tests (capture parse → stream → engine → response) |
+| `scripts/smoke.sh` | Linux VM smoke test on `lo`/NIC with curl attacks |
 
 ## Hard rules
 

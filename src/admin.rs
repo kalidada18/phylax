@@ -13,6 +13,7 @@ pub struct Counters {
     events_emitted: AtomicU64,
     events_deduped: AtomicU64,
     crs_hits: AtomicU64,
+    sigma_hits: AtomicU64,
     shadow_hits: AtomicU64,
     ioc_hits: AtomicU64,
     blocks: AtomicU64,
@@ -54,6 +55,9 @@ impl Counters {
     pub fn inc_shadow_hits(&self) {
         Self::bump(&self.shadow_hits);
     }
+    pub fn inc_sigma_hits(&self) {
+        Self::bump(&self.sigma_hits);
+    }
     pub fn inc_ioc_hits(&self) {
         Self::bump(&self.ioc_hits);
     }
@@ -94,6 +98,7 @@ impl Counters {
         m("phylax_events_emitted_total", "Events emitted", "counter", self.events_emitted.load(r));
         m("phylax_events_deduped_total", "Events suppressed by dedupe", "counter", self.events_deduped.load(r));
         m("phylax_crs_hits_total", "CRS rule hits", "counter", self.crs_hits.load(r));
+        m("phylax_sigma_hits_total", "Sigma rule hits", "counter", self.sigma_hits.load(r));
         m("phylax_shadow_hits_total", "Shadow rule hits", "counter", self.shadow_hits.load(r));
         m("phylax_ioc_hits_total", "IOC hits", "counter", self.ioc_hits.load(r));
         m("phylax_blocks_total", "Response blocks applied", "counter", self.blocks.load(r));

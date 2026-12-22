@@ -9,8 +9,12 @@ mod ioc;
 mod packet;
 mod response;
 mod rules;
+mod sigma;
 mod stream;
 mod yara;
+
+#[cfg(test)]
+mod pipeline_test;
 
 use std::collections::HashMap;
 use std::env;
@@ -33,6 +37,7 @@ use http::{validate_request, HttpLimits, HttpRequest, ValidationIssue};
 use ioc::IocSet;
 use packet::{parse_frame, FlowKey, PacketInfo};
 use response::{BlockBackend, NftBackend, ResponseOrchestrator};
+use sigma::SigmaEngine;
 use stream::{ConnectionTracker, MessageResult, TrackedMessage};
 use yara::YaraEngine;
 
@@ -127,6 +132,7 @@ struct Shared {
     engine: RwLock<Arc<WebEngine>>,
     ioc: Arc<IocSet>,
     anomaly: Mutex<AnomalyEngine>,
+    sigma: Mutex<Option<SigmaEngine>>,
     yara: Option<Mutex<YaraEngine>>,
     response: Option<Mutex<ResponseOrchestrator>>,
     sink: Mutex<EventSink>,
@@ -301,6 +307,24 @@ fn handle_messages(shared: &Shared, msgs: Vec<TrackedMessage>) {
                     }
                 }
 
+                if let Some(s) = shared.sigma.lock().unwrap().as_mut() {
+                    let matches = s.inspect(&req, &key);
+                    for m in matches {
+                        shared.counters.inc_sigma_hits();
+                        let mut ev = base_event(&key);
+                        ev.severity = m.severity;
+                        ev.category = "sigma".to_string();
+                        ev.source_engine = "sigma".to_string();
+                        ev.http_method = Some(req.method.clone());
+                        ev.http_uri = Some(req.uri.clone());
+                        ev.signature_id = m.rule_id;
+                        ev.signature_name = m.title;
+                        ev.mitre_technique = m.mitre_technique;
+                        emit(shared, ev);
+                        maybe_block(shared, &key, m.severity, "sigma");
+                    }
+                }
+
                 maybe_scan_yara(shared, &key, &req, escalated);
             }
         }
@@ -430,6 +454,26 @@ fn load_engine(cfg: &Config) -> Arc<WebEngine> {
     }
 }
 
+fn load_sigma_engine(cfg: &Config) -> Option<SigmaEngine> {
+    if !cfg.sigma.enabled {
+        return None;
+    }
+    match SigmaEngine::from_config(&cfg.sigma) {
+        Ok(s) if s.rule_count() > 0 => {
+            eprintln!("phylax: sigma loaded {} rules from {}", s.rule_count(), cfg.sigma.rules_dir);
+            Some(s)
+        }
+        Ok(_) => {
+            eprintln!("phylax: sigma: no rules loaded from {}; sigma disabled", cfg.sigma.rules_dir);
+            None
+        }
+        Err(e) => {
+            eprintln!("phylax: sigma load failed: {}; continuing without sigma", e);
+            None
+        }
+    }
+}
+
 fn print_usage() {
     println!("Usage: phylax [--config FILE] [--learn] [IFACE] [IOC_FILE]");
     println!("       phylax --detect-profile");
@@ -468,6 +512,14 @@ fn run_doctor(cfg: &Config, config_path: Option<&Path>) {
     match WebEngine::from_config(&cfg.web.crs) {
         Ok(e) => println!("  crs: {} rules, paranoia level {}", e.rule_count(), e.paranoia_level()),
         Err(e) => println!("  crs: ERROR {}", e),
+    }
+    if cfg.sigma.enabled {
+        match SigmaEngine::from_config(&cfg.sigma) {
+            Ok(s) => println!("  sigma: {} rules from {}", s.rule_count(), cfg.sigma.rules_dir),
+            Err(e) => println!("  sigma: ERROR {}", e),
+        }
+    } else {
+        println!("  sigma: disabled");
     }
     if cfg.yara.enabled {
         match YaraEngine::from_config(&cfg.yara) {
@@ -625,6 +677,7 @@ fn main() {
         engine: RwLock::new(engine),
         ioc: Arc::new(ioc),
         anomaly: Mutex::new(AnomalyEngine::new(&cfg.anomaly)),
+        sigma: Mutex::new(load_sigma_engine(&cfg)),
         yara,
         response,
         sink: Mutex::new(sink),
@@ -688,6 +741,7 @@ fn main() {
                 }
                 Err(e) => eprintln!("phylax: rule reload failed: {}; keeping previous rules", e),
             }
+            *shared.sigma.lock().unwrap() = load_sigma_engine(&shared.cfg);
         }
         if let Some(resp) = &shared.response {
             let mut r = resp.lock().unwrap();

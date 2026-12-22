@@ -14,6 +14,7 @@ pub struct Config {
     pub yara: YaraConfig,
     pub admin: AdminConfig,
     pub ioc: IocConfig,
+    pub sigma: SigmaConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -182,6 +183,24 @@ impl Default for AdminConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct IocConfig {
     pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SigmaConfig {
+    pub enabled: bool,
+    pub rules_dir: String,
+    pub per_rule_rate_limit_per_min: u32,
+}
+
+impl Default for SigmaConfig {
+    fn default() -> Self {
+        SigmaConfig {
+            enabled: true,
+            rules_dir: "/etc/phylax/sigma".to_string(),
+            per_rule_rate_limit_per_min: 100,
+        }
+    }
 }
 
 impl Config {
