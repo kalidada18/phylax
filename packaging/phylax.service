@@ -1,0 +1,21 @@
+[Unit]
+Description=ThreatBase Phylax NDR sensor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/phylax --config /etc/phylax/phylax.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/log/phylax
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+WatchdogSec=30
+
+[Install]
+WantedBy=multi-user.target

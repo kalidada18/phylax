@@ -1,0 +1,763 @@
+mod admin;
+mod anomaly;
+mod capture;
+mod config;
+mod engine;
+mod event;
+mod http;
+mod ioc;
+mod packet;
+mod response;
+mod rules;
+mod stream;
+mod yara;
+
+use std::collections::HashMap;
+use std::env;
+use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use admin::Counters;
+use anomaly::{AnomalyEngine, AnomalyHit};
+use capture::open_capture;
+use config::Config;
+use engine::WebEngine;
+use event::{now_ms, Event, EventSink, Severity};
+use http::{validate_request, HttpLimits, HttpRequest, ValidationIssue};
+use ioc::IocSet;
+use packet::{parse_frame, FlowKey, PacketInfo};
+use response::{BlockBackend, NftBackend, ResponseOrchestrator};
+use stream::{ConnectionTracker, MessageResult, TrackedMessage};
+use yara::YaraEngine;
+
+const FANOUT_GROUP: u16 = 0x5048;
+const DEDUPE_WINDOW: Duration = Duration::from_secs(60);
+const METHOD_ALLOWLIST: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+struct FlowStats {
+    packets: u64,
+    bytes: u64,
+    first_seen_ms: u64,
+    first: Instant,
+    last: Instant,
+}
+
+struct FlowTable {
+    flows: HashMap<FlowKey, FlowStats>,
+    max_flows: usize,
+    idle: Duration,
+}
+
+impl FlowTable {
+    fn new(max_flows: usize, idle: Duration) -> Self {
+        FlowTable { flows: HashMap::new(), max_flows, idle }
+    }
+
+    /// Returns (is_new_flow, evicted_due_to_cap).
+    fn record(&mut self, pkt: &PacketInfo<'_>) -> (bool, Option<(FlowKey, FlowStats)>) {
+        let now = Instant::now();
+        if let Some(f) = self.flows.get_mut(&pkt.key) {
+            f.packets += 1;
+            f.bytes += pkt.len as u64;
+            f.last = now;
+            return (false, None);
+        }
+        let evicted = if self.flows.len() >= self.max_flows {
+            // ponytail: O(n) evict-oldest only when the cap is hit; clock/LRU if this shows up in a profile
+            let oldest = self.flows.iter().min_by_key(|(_, f)| f.last).map(|(k, _)| *k);
+            oldest.and_then(|k| self.flows.remove(&k).map(|f| (k, f)))
+        } else {
+            None
+        };
+        self.flows.insert(
+            pkt.key,
+            FlowStats { packets: 1, bytes: pkt.len as u64, first_seen_ms: now_ms(), first: now, last: now },
+        );
+        (true, evicted)
+    }
+
+    fn evict_expired(&mut self) -> Vec<(FlowKey, FlowStats)> {
+        let now = Instant::now();
+        let idle = self.idle;
+        let expired: Vec<FlowKey> = self
+            .flows
+            .iter()
+            .filter(|(_, f)| now.duration_since(f.last) >= idle)
+            .map(|(k, _)| *k)
+            .collect();
+        expired
+            .into_iter()
+            .filter_map(|k| self.flows.remove(&k).map(|f| (k, f)))
+            .collect()
+    }
+
+    fn len(&self) -> usize {
+        self.flows.len()
+    }
+}
+
+fn flow_json(key: &FlowKey, f: &FlowStats) -> String {
+    format!(
+        "{{\"ts\":{},\"type\":\"flow\",\"src\":\"{}\",\"dst\":\"{}\",\"sport\":{},\"dport\":{},\"proto\":{},\"packets\":{},\"bytes\":{},\"duration_ms\":{}}}",
+        f.first_seen_ms,
+        key.src,
+        key.dst,
+        key.sport,
+        key.dport,
+        key.proto,
+        f.packets,
+        f.bytes,
+        f.last.duration_since(f.first).as_millis()
+    )
+}
+
+fn emit_flow(key: &FlowKey, f: &FlowStats) {
+    println!("{}", flow_json(key, f));
+}
+
+struct Shared {
+    cfg: Config,
+    limits: HttpLimits,
+    engine: RwLock<Arc<WebEngine>>,
+    ioc: Arc<IocSet>,
+    anomaly: Mutex<AnomalyEngine>,
+    yara: Option<Mutex<YaraEngine>>,
+    response: Option<Mutex<ResponseOrchestrator>>,
+    sink: Mutex<EventSink>,
+    counters: Arc<Counters>,
+    learn: Option<Mutex<HashMap<u32, u64>>>,
+}
+
+fn base_event(key: &FlowKey) -> Event {
+    Event {
+        ts: 0,
+        event_id: 0,
+        severity: Severity::Info,
+        category: String::new(),
+        source_engine: String::new(),
+        src: key.src,
+        dst: key.dst,
+        sport: key.sport,
+        dport: key.dport,
+        proto: key.proto,
+        http_method: None,
+        http_uri: None,
+        http_status: None,
+        signature_id: String::new(),
+        signature_name: String::new(),
+        mitre_technique: None,
+        host_id: String::new(),
+        sensor_version: String::new(),
+        rule_pack_version: String::new(),
+    }
+}
+
+fn emit(shared: &Shared, ev: Event) {
+    let printed = {
+        let mut sink = shared.sink.lock().unwrap();
+        sink.emit(ev)
+    };
+    if printed {
+        shared.counters.inc_events_emitted();
+    } else {
+        shared.counters.inc_events_deduped();
+    }
+}
+
+fn emit_protocol_issue(shared: &Shared, key: &FlowKey, req: Option<&HttpRequest>, issue: ValidationIssue) {
+    let mut ev = base_event(key);
+    ev.severity = issue.severity;
+    ev.category = "protocol_abuse".to_string();
+    ev.source_engine = "http".to_string();
+    if let Some(r) = req {
+        ev.http_method = Some(r.method.clone());
+        ev.http_uri = Some(r.uri.clone());
+    }
+    ev.signature_id = issue.id.to_string();
+    ev.signature_name = issue.message;
+    emit(shared, ev);
+}
+
+fn emit_anomaly(shared: &Shared, key: &FlowKey, req: Option<&HttpRequest>, hit: AnomalyHit) {
+    shared.counters.inc_anomaly_hits();
+    let mut ev = base_event(key);
+    ev.severity = hit.severity;
+    ev.category = "anomaly".to_string();
+    ev.source_engine = "anomaly".to_string();
+    if let Some(r) = req {
+        ev.http_method = Some(r.method.clone());
+        ev.http_uri = Some(r.uri.clone());
+    }
+    ev.signature_id = hit.signature_id.to_string();
+    ev.signature_name = hit.signature_name;
+    emit(shared, ev);
+}
+
+fn maybe_block(shared: &Shared, key: &FlowKey, severity: Severity, category: &str) {
+    if let Some(resp) = &shared.response {
+        let mut r = resp.lock().unwrap();
+        let mut s = shared.sink.lock().unwrap();
+        let blocked = r.on_event(key, severity, category, &mut s);
+        drop(s);
+        drop(r);
+        if blocked {
+            shared.counters.inc_blocks();
+        }
+    }
+}
+
+fn maybe_scan_yara(shared: &Shared, key: &FlowKey, req: &HttpRequest, escalated: bool) {
+    let yara_mutex = match &shared.yara {
+        Some(y) => y,
+        None => return,
+    };
+    if req.body.is_empty() {
+        return;
+    }
+    let should_scan = match shared.cfg.yara.mode.as_str() {
+        "all_http" | "flow_end_subset" => true,
+        _ => escalated,
+    };
+    if !should_scan {
+        return;
+    }
+    let hits = {
+        let mut y = yara_mutex.lock().unwrap();
+        y.scan(&req.body)
+    };
+    for hit in hits {
+        shared.counters.inc_yara_hits();
+        let mut ev = base_event(key);
+        ev.severity = Severity::High;
+        ev.category = "payload".to_string();
+        ev.source_engine = "yara".to_string();
+        ev.http_method = Some(req.method.clone());
+        ev.http_uri = Some(req.uri.clone());
+        ev.signature_id = hit.rule.clone();
+        ev.signature_name = format!("YARA rule matched: {}", hit.rule);
+        emit(shared, ev);
+    }
+}
+
+fn handle_messages(shared: &Shared, msgs: Vec<TrackedMessage>) {
+    for msg in msgs {
+        let key = msg.key;
+        match msg.result {
+            MessageResult::Invalid(issue) => emit_protocol_issue(shared, &key, None, issue),
+            MessageResult::Request(req) => {
+                let scan_hit = {
+                    let mut a = shared.anomaly.lock().unwrap();
+                    a.on_request(key.src, &req)
+                };
+                if let Some(hit) = scan_hit {
+                    emit_anomaly(shared, &key, Some(&req), hit);
+                }
+
+                let issues = validate_request(&req, &shared.limits, METHOD_ALLOWLIST);
+                let mut escalated = !issues.is_empty();
+                for issue in issues {
+                    emit_protocol_issue(shared, &key, Some(&req), issue);
+                }
+
+                if shared.cfg.web.crs.enabled {
+                    let eng = shared.engine.read().unwrap().clone();
+                    let verdict = eng.inspect(&req);
+                    if verdict.attack {
+                        escalated = true;
+                        for m in &verdict.matches {
+                            shared.counters.inc_crs_hits();
+                            if let Some(learn) = &shared.learn {
+                                *learn.lock().unwrap().entry(m.rule_id).or_insert(0) += 1;
+                            }
+                            let mut ev = base_event(&key);
+                            ev.severity = m.severity;
+                            ev.category = "web_attack".to_string();
+                            ev.source_engine = "crs-lite".to_string();
+                            ev.http_method = Some(req.method.clone());
+                            ev.http_uri = Some(req.uri.clone());
+                            ev.signature_id = m.rule_id.to_string();
+                            ev.signature_name = format!("{} [{}]", m.message, m.target);
+                            emit(shared, ev);
+                            maybe_block(shared, &key, m.severity, "web_attack");
+                        }
+                    }
+                    for m in eng.inspect_shadow(&req) {
+                        shared.counters.inc_shadow_hits();
+                        let mut ev = base_event(&key);
+                        ev.severity = m.severity;
+                        ev.category = "web_shadow".to_string();
+                        ev.source_engine = "crs-shadow".to_string();
+                        ev.http_method = Some(req.method.clone());
+                        ev.http_uri = Some(req.uri.clone());
+                        ev.signature_id = m.rule_id.to_string();
+                        ev.signature_name = format!("{} [{}]", m.message, m.target);
+                        emit(shared, ev);
+                    }
+                }
+
+                maybe_scan_yara(shared, &key, &req, escalated);
+            }
+        }
+    }
+}
+
+fn check_ioc(shared: &Shared, key: &FlowKey) {
+    if shared.ioc.len() == 0 {
+        return;
+    }
+    for (ip, side) in [(key.src, "src"), (key.dst, "dst")] {
+        if let Some(entry) = shared.ioc.lookup(ip) {
+            shared.counters.inc_ioc_hits();
+            let mut ev = base_event(key);
+            ev.severity = Severity::High;
+            ev.category = "ioc".to_string();
+            ev.source_engine = "ioc".to_string();
+            ev.signature_id = format!("ioc.ip.{}", side);
+            ev.signature_name = format!("IOC IP match: {}", ip);
+            ev.mitre_technique = entry.technique.clone();
+            emit(shared, ev);
+        }
+    }
+    if shared.ioc.lookup(key.src).is_some() {
+        maybe_block(shared, key, Severity::High, "ioc");
+    }
+}
+
+fn sniff_status(payload: &[u8]) -> Option<u16> {
+    if !payload.starts_with(b"HTTP/1.") {
+        return None;
+    }
+    let sp = payload.iter().position(|&b| b == b' ')?;
+    let rest = payload.get(sp + 1..sp + 4)?;
+    if !rest.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((rest[0] - b'0') as u16 * 100 + (rest[1] - b'0') as u16 * 10 + (rest[2] - b'0') as u16)
+}
+
+fn finish_flow(shared: &Shared, key: FlowKey, f: FlowStats) {
+    emit_flow(&key, &f);
+    let duration_ms = f.last.duration_since(f.first).as_millis();
+    let hit = {
+        let mut a = shared.anomaly.lock().unwrap();
+        a.on_flow(&key, f.bytes, f.packets, duration_ms)
+    };
+    if let Some(hit) = hit {
+        emit_anomaly(shared, &key, None, hit);
+    }
+}
+
+fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
+    let idle = Duration::from_secs(shared.cfg.flow.timeout_established_s);
+    let mut table = FlowTable::new(shared.cfg.flow.max_concurrent_flows, idle);
+    let mut tracker = ConnectionTracker::new(shared.limits.clone(), shared.cfg.flow.max_stream_bytes, idle);
+    let mut buf = vec![0u8; 65536];
+    let mut last_sweep = Instant::now();
+
+    loop {
+        let n = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+            )
+        };
+        if n > 0 {
+            shared.counters.inc_packets();
+            if let Some(pkt) = parse_frame(&buf[..n as usize]) {
+                let (is_new, evicted) = table.record(&pkt);
+                if let Some((k, f)) = evicted {
+                    finish_flow(&shared, k, f);
+                }
+                if is_new {
+                    shared.counters.inc_flows(1);
+                    check_ioc(&shared, &pkt.key);
+                }
+                if let Some(seq) = pkt.tcp_seq {
+                    if let Some(status) = sniff_status(pkt.payload) {
+                        let mut a = shared.anomaly.lock().unwrap();
+                        a.on_response_status(pkt.key.dst, status);
+                    }
+                    let msgs = tracker.feed(&pkt.key, seq, pkt.tcp_flags, pkt.payload);
+                    if !msgs.is_empty() {
+                        handle_messages(&shared, msgs);
+                    }
+                }
+            }
+            shared.counters.set_stored_flows(table.len() as u64);
+        } else if n < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EAGAIN) | Some(libc::EINTR) => {}
+                _ => {
+                    eprintln!("phylax: recv: {}", err);
+                    break;
+                }
+            }
+        }
+        if last_sweep.elapsed() >= Duration::from_secs(1) {
+            for (k, f) in table.evict_expired() {
+                finish_flow(&shared, k, f);
+            }
+            tracker.evict_idle();
+            shared.counters.set_stored_flows(table.len() as u64);
+            last_sweep = Instant::now();
+        }
+    }
+}
+
+fn load_engine(cfg: &Config) -> Arc<WebEngine> {
+    match WebEngine::from_config(&cfg.web.crs) {
+        Ok(e) => {
+            eprintln!(
+                "phylax: crs engine loaded: {} rules, paranoia level {}",
+                e.rule_count(),
+                e.paranoia_level()
+            );
+            Arc::new(e)
+        }
+        Err(e) => {
+            eprintln!("phylax: rule pack error: {}; falling back to built-in pack", e);
+            Arc::new(WebEngine::with_threshold(cfg.web.crs.inbound_threshold))
+        }
+    }
+}
+
+fn print_usage() {
+    println!("Usage: phylax [--config FILE] [--learn] [IFACE] [IOC_FILE]");
+    println!("       phylax --detect-profile");
+    println!("       phylax doctor [--config FILE]");
+}
+
+fn run_doctor(cfg: &Config, config_path: Option<&Path>) {
+    println!("phylax doctor");
+    println!(
+        "  config: {}",
+        config_path.map(|p| p.display().to_string()).unwrap_or_else(|| "(built-in defaults)".to_string())
+    );
+    println!("  profile: {}", config::detect_profile());
+    let iface = &cfg.capture.interface;
+    let exists = std::ffi::CString::new(iface.as_str())
+        .ok()
+        .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) } != 0)
+        .unwrap_or(false);
+    println!("  interface {}: {}", iface, if exists { "exists" } else { "MISSING" });
+    println!("  capture workers: {}", cfg.capture.workers);
+    match Command::new("nft").arg("--version").output() {
+        Ok(o) if o.status.success() => {
+            println!("  nft: {}", String::from_utf8_lossy(&o.stdout).trim());
+        }
+        Ok(_) => println!("  nft: present but --version failed"),
+        Err(e) => println!("  nft: unavailable ({})", e),
+    }
+    if cfg.ioc.path.is_empty() {
+        println!("  ioc: none configured");
+    } else {
+        match IocSet::load(Path::new(&cfg.ioc.path)) {
+            Ok(s) => println!("  ioc: {} entries from {}", s.len(), cfg.ioc.path),
+            Err(e) => println!("  ioc: ERROR {}", e),
+        }
+    }
+    match WebEngine::from_config(&cfg.web.crs) {
+        Ok(e) => println!("  crs: {} rules, paranoia level {}", e.rule_count(), e.paranoia_level()),
+        Err(e) => println!("  crs: ERROR {}", e),
+    }
+    if cfg.yara.enabled {
+        match YaraEngine::from_config(&cfg.yara) {
+            Ok(y) => println!("  yara: {} rules from {}", y.rule_count(), cfg.yara.rules_dir),
+            Err(e) => println!("  yara: ERROR {}", e),
+        }
+    } else {
+        println!("  yara: disabled");
+    }
+    println!(
+        "  admin: {}",
+        if cfg.admin.enabled { cfg.admin.listen.as_str() } else { "disabled" }
+    );
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut config_path: Option<PathBuf> = None;
+    let mut iface_arg: Option<String> = None;
+    let mut ioc_arg: Option<String> = None;
+    let mut detect_profile_flag = false;
+    let mut learn = false;
+    let mut doctor = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("phylax: --config needs a path");
+                    std::process::exit(2);
+                }
+                config_path = Some(PathBuf::from(&args[i]));
+            }
+            "--detect-profile" => detect_profile_flag = true,
+            "--learn" => learn = true,
+            "--doctor" | "doctor" => doctor = true,
+            "--help" | "-h" => {
+                print_usage();
+                return;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("phylax: unknown flag {}", other);
+                std::process::exit(2);
+            }
+            other => {
+                if iface_arg.is_none() {
+                    iface_arg = Some(other.to_string());
+                } else if ioc_arg.is_none() {
+                    ioc_arg = Some(other.to_string());
+                } else {
+                    eprintln!("phylax: unexpected argument {}", other);
+                    std::process::exit(2);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if detect_profile_flag {
+        println!("{}", config::detect_profile());
+        return;
+    }
+
+    let mut cfg = match &config_path {
+        Some(p) => match Config::load(p) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("phylax: config: {}", e);
+                std::process::exit(1);
+            }
+        },
+        None => Config::default(),
+    };
+    if let Some(iface) = iface_arg {
+        cfg.capture.interface = iface;
+    }
+    if let Some(ioc) = ioc_arg {
+        cfg.ioc.path = ioc;
+    }
+    let errors = cfg.validate();
+    if !errors.is_empty() {
+        eprintln!("phylax: invalid config: {}", errors.join("; "));
+        std::process::exit(1);
+    }
+
+    if doctor {
+        run_doctor(&cfg, config_path.as_deref());
+        return;
+    }
+
+    let counters = Counters::new();
+    let ready = Arc::new(AtomicBool::new(false));
+
+    let engine = load_engine(&cfg);
+
+    let ioc = if cfg.ioc.path.is_empty() {
+        IocSet::empty()
+    } else {
+        match IocSet::load(Path::new(&cfg.ioc.path)) {
+            Ok(s) => {
+                eprintln!("phylax: loaded {} IOC entries from {}", s.len(), cfg.ioc.path);
+                s
+            }
+            Err(e) => {
+                eprintln!("phylax: IOC load {}: {}; continuing without IOC", cfg.ioc.path, e);
+                IocSet::empty()
+            }
+        }
+    };
+
+    let yara = if cfg.yara.enabled {
+        match YaraEngine::from_config(&cfg.yara) {
+            Ok(y) if !y.is_empty() => {
+                eprintln!("phylax: yara loaded {} rules", y.rule_count());
+                Some(Mutex::new(y))
+            }
+            Ok(_) => {
+                eprintln!("phylax: yara: no rules loaded from {}; yara disabled", cfg.yara.rules_dir);
+                None
+            }
+            Err(e) => {
+                eprintln!("phylax: yara load failed: {}; continuing without yara", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let response = if cfg.response.enabled && !learn {
+        let backend: Box<dyn BlockBackend> = Box::new(NftBackend::new(cfg.response.dry_run));
+        Some(Mutex::new(ResponseOrchestrator::new(cfg.response.clone(), vec![], backend)))
+    } else {
+        None
+    };
+
+    let sink = EventSink::new(
+        DEDUPE_WINDOW,
+        env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string()),
+        env!("CARGO_PKG_VERSION").to_string(),
+        "crs-subset-v1".to_string(),
+    );
+
+    let limits = HttpLimits {
+        max_header_count: cfg.http.max_header_count,
+        max_header_bytes: cfg.http.max_header_size_bytes,
+        max_uri_bytes: cfg.http.max_uri_length_bytes,
+        max_body_bytes: cfg.http.max_body_inspect_bytes,
+    };
+
+    let shared = Arc::new(Shared {
+        cfg: cfg.clone(),
+        limits,
+        engine: RwLock::new(engine),
+        ioc: Arc::new(ioc),
+        anomaly: Mutex::new(AnomalyEngine::new(&cfg.anomaly)),
+        yara,
+        response,
+        sink: Mutex::new(sink),
+        counters: counters.clone(),
+        learn: if learn { Some(Mutex::new(HashMap::new())) } else { None },
+    });
+
+    let iface = cfg.capture.interface.clone();
+    let workers = cfg.capture.workers.max(1);
+    let fanout = if workers > 1 { Some(FANOUT_GROUP) } else { None };
+    let mut fds = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        match open_capture(&iface, fanout) {
+            Ok(fd) => fds.push(fd),
+            Err(e) => {
+                eprintln!("phylax: capture {}: {} (needs root/CAP_NET_RAW)", iface, e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if cfg.admin.enabled {
+        match cfg.admin.listen.parse::<SocketAddr>() {
+            Ok(addr) => match admin::serve(addr, counters.clone(), ready.clone()) {
+                Ok(_) => eprintln!("phylax: admin on http://{}", addr),
+                Err(e) => eprintln!("phylax: admin bind {}: {} (continuing without admin)", addr, e),
+            },
+            Err(e) => eprintln!("phylax: admin.listen invalid: {}", e),
+        }
+    }
+
+    for fd in fds {
+        let s = shared.clone();
+        thread::spawn(move || run_worker(fd, s));
+    }
+    ready.store(true, Ordering::Relaxed);
+    eprintln!("phylax: capturing on {} with {} worker(s)", iface, workers);
+    if learn {
+        eprintln!("phylax: --learn mode: blocking disabled, per-rule match counts printed every 10s");
+    }
+
+    static RELOAD: AtomicBool = AtomicBool::new(false);
+    extern "C" fn on_sighup(_: libc::c_int) {
+        RELOAD.store(true, Ordering::Relaxed);
+    }
+    let handler: extern "C" fn(libc::c_int) = on_sighup;
+    unsafe {
+        libc::signal(libc::SIGHUP, handler as usize);
+    }
+
+    let mut last_learn = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(200));
+        if RELOAD.swap(false, Ordering::Relaxed) {
+            match WebEngine::from_config(&shared.cfg.web.crs) {
+                Ok(e) => {
+                    let count = e.rule_count();
+                    *shared.engine.write().unwrap() = Arc::new(e);
+                    shared.counters.inc_rule_reloads();
+                    eprintln!("phylax: reloaded rule pack: {} rules", count);
+                }
+                Err(e) => eprintln!("phylax: rule reload failed: {}; keeping previous rules", e),
+            }
+        }
+        if let Some(resp) = &shared.response {
+            let mut r = resp.lock().unwrap();
+            let mut s = shared.sink.lock().unwrap();
+            r.sweep(&mut s);
+        }
+        {
+            let mut a = shared.anomaly.lock().unwrap();
+            a.evict_idle();
+        }
+        if let Some(learn_map) = &shared.learn {
+            if last_learn.elapsed() >= Duration::from_secs(10) {
+                let map = learn_map.lock().unwrap();
+                if !map.is_empty() {
+                    let mut entries: Vec<(&u32, &u64)> = map.iter().collect();
+                    entries.sort_by_key(|(id, _)| **id);
+                    let summary: Vec<String> = entries.iter().map(|(id, n)| format!("{}={}", id, n)).collect();
+                    eprintln!("phylax: learn rule matches: {}", summary.join(" "));
+                }
+                last_learn = Instant::now();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn key(dport: u16) -> FlowKey {
+        FlowKey {
+            src: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            dst: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            sport: 40000,
+            dport,
+            proto: 6,
+        }
+    }
+
+    fn pkt(dport: u16) -> PacketInfo<'static> {
+        PacketInfo { key: key(dport), len: 40, tcp_seq: Some(1), tcp_flags: 0x18, payload: &[] }
+    }
+
+    #[test]
+    fn flow_table_aggregates_and_caps() {
+        let mut t = FlowTable::new(1, Duration::from_secs(300));
+        let (new, evicted) = t.record(&pkt(80));
+        assert!(new);
+        assert!(evicted.is_none());
+        let (new, _) = t.record(&pkt(80));
+        assert!(!new);
+        let f = t.flows.get(&key(80)).unwrap();
+        assert_eq!((f.packets, f.bytes), (2, 80));
+        assert!(flow_json(&key(80), f).contains("\"packets\":2"));
+
+        let (new, evicted) = t.record(&pkt(443));
+        assert!(new);
+        assert!(evicted.is_some());
+        assert_eq!(t.len(), 1);
+        assert!(t.flows.contains_key(&key(443)));
+    }
+
+    #[test]
+    fn sniff_status_parses_responses() {
+        assert_eq!(sniff_status(b"HTTP/1.1 404 Not Found\r\n"), Some(404));
+        assert_eq!(sniff_status(b"HTTP/1.1 200 OK\r\n"), Some(200));
+        assert_eq!(sniff_status(b"HTTP/1.0 403 Forbidden\r\n"), Some(403));
+        assert_eq!(sniff_status(b"hello"), None);
+        assert_eq!(sniff_status(b"HTTP/1.1 abc"), None);
+        assert_eq!(sniff_status(b"HTTP/1.1 20"), None);
+    }
+}

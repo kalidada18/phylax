@@ -1,0 +1,187 @@
+use std::collections::HashMap;
+use std::fs;
+use std::net::IpAddr;
+use std::path::Path;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IocEntry {
+    pub technique: Option<String>, // optional MITRE technique from the feed line
+}
+
+pub struct IocSet {
+    v4_exact: HashMap<u32, IocEntry>,
+    v4_cidrs: Vec<(u32, u32, IocEntry)>, // (net, mask, entry)
+    v6_exact: HashMap<u128, IocEntry>,
+    v6_cidrs: Vec<(u128, u128, IocEntry)>, // (net, mask, entry)
+}
+
+impl IocSet {
+    /// Load IP indicators from a text file. Format per line:
+    ///   `1.2.3.4`  or `1.2.3.0/24` or `2001:db8::/32`, optionally `,T1071` technique suffix.
+    /// '#' starts a comment; blank lines ignored; malformed lines skipped silently.
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let mut set = Self::empty();
+        let text = fs::read_to_string(path)?;
+        for line in text.lines() {
+            set.insert_line(line);
+        }
+        Ok(set)
+    }
+
+    /// Exact IP match first, then longest-prefix (or any-prefix) CIDR match.
+    pub fn lookup(&self, ip: IpAddr) -> Option<&IocEntry> {
+        match ip {
+            IpAddr::V4(v4) => {
+                let bits = u32::from(v4);
+                if let Some(e) = self.v4_exact.get(&bits) {
+                    return Some(e);
+                }
+                // ponytail: linear CIDR scan; sort by prefix length / radix trie if the CIDR list grows.
+                self.v4_cidrs
+                    .iter()
+                    .find(|(net, mask, _)| (bits & *mask) == *net)
+                    .map(|(_, _, e)| e)
+            }
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6);
+                if let Some(e) = self.v6_exact.get(&bits) {
+                    return Some(e);
+                }
+                self.v6_cidrs
+                    .iter()
+                    .find(|(net, mask, _)| (bits & *mask) == *net)
+                    .map(|(_, _, e)| e)
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.v4_exact.len() + self.v4_cidrs.len() + self.v6_exact.len() + self.v6_cidrs.len()
+    }
+}
+
+/// Also expose a pure constructor for tests and future inline feeds:
+impl IocSet {
+    pub fn empty() -> Self {
+        Self {
+            v4_exact: HashMap::new(),
+            v4_cidrs: Vec::new(),
+            v6_exact: HashMap::new(),
+            v6_cidrs: Vec::new(),
+        }
+    }
+
+    pub fn insert_line(&mut self, line: &str) {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            return;
+        }
+        let mut parts = line.split(',');
+        let indicator = parts.next().unwrap_or("").trim();
+        let technique = parts
+            .next()
+            .map(|t| t.trim().to_uppercase())
+            .filter(|t| !t.is_empty());
+        if indicator.is_empty() {
+            return;
+        }
+        let entry = IocEntry { technique };
+
+        if let Some((addr, prefix)) = indicator.split_once('/') {
+            let Ok(ip) = addr.trim().parse::<IpAddr>() else {
+                return;
+            };
+            let Ok(prefix) = prefix.trim().parse::<u8>() else {
+                return;
+            };
+            match ip {
+                IpAddr::V4(v4) => {
+                    if prefix > 32 {
+                        return;
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    self.v4_cidrs.push((u32::from(v4) & mask, mask, entry));
+                }
+                IpAddr::V6(v6) => {
+                    if prefix > 128 {
+                        return;
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    self.v6_cidrs.push((u128::from(v6) & mask, mask, entry));
+                }
+            }
+            return;
+        }
+
+        let Ok(ip) = indicator.parse::<IpAddr>() else {
+            return;
+        };
+        match ip {
+            IpAddr::V4(v4) => {
+                self.v4_exact.insert(u32::from(v4), entry);
+            }
+            IpAddr::V6(v6) => {
+                self.v6_exact.insert(u128::from(v6), entry);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_lookup() {
+        let mut s = IocSet::empty();
+        s.insert_line("1.2.3.4");
+        s.insert_line("10.0.0.0/24,T1071");
+        s.insert_line("2001:db8::1");
+        s.insert_line(" 2001:db8:abcd::/64 , t1059 # inline comment");
+        s.insert_line("# full comment");
+        s.insert_line("");
+        s.insert_line("not-an-ip");
+        s.insert_line("10.0.0.0/33");
+        s.insert_line("2001:db8::/129");
+        assert_eq!(s.len(), 4);
+
+        let hit = s.lookup("1.2.3.4".parse().unwrap()).unwrap();
+        assert_eq!(hit.technique, None);
+        assert!(s.lookup("1.2.3.5".parse().unwrap()).is_none());
+
+        let hit = s.lookup("10.0.0.77".parse().unwrap()).unwrap();
+        assert_eq!(hit.technique.as_deref(), Some("T1071"));
+        assert!(s.lookup("10.0.1.77".parse().unwrap()).is_none());
+
+        assert!(s.lookup("2001:db8::1".parse().unwrap()).is_some());
+        let hit = s.lookup("2001:db8:abcd::99".parse().unwrap()).unwrap();
+        assert_eq!(hit.technique.as_deref(), Some("T1059"));
+        assert!(s.lookup("2001:db8:abce::1".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn zero_and_full_prefixes() {
+        let mut s = IocSet::empty();
+        s.insert_line("0.0.0.0/0");
+        s.insert_line("9.9.9.9/32");
+        s.insert_line("2001:db8::/128");
+        assert_eq!(s.len(), 3);
+        assert!(s.lookup("8.8.8.8".parse().unwrap()).is_some());
+        assert!(s.lookup("9.9.9.9".parse().unwrap()).is_some());
+        assert!(s.lookup("2001:db8::".parse().unwrap()).is_some());
+        assert!(s.lookup("2001:db8::1".parse().unwrap()).is_none());
+
+        let mut any6 = IocSet::empty();
+        any6.insert_line("::/0,T0000");
+        assert!(any6.lookup("2001:db8::1".parse().unwrap()).is_some());
+        assert!(any6.lookup("1.2.3.4".parse().unwrap()).is_none());
+    }
+}

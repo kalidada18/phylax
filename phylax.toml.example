@@ -1,0 +1,55 @@
+# Phylax example configuration (balanced profile defaults; see design.md §8)
+
+[capture]
+interface = "eth0"
+workers = 2
+
+[flow]
+max_concurrent_flows = 100000
+timeout_established_s = 300
+max_stream_bytes = 262144
+
+[http]
+max_header_count = 100
+max_header_size_bytes = 8192
+max_uri_length_bytes = 8192
+max_body_inspect_bytes = 131072
+
+[web.crs]
+enabled = true
+paranoia_level = 1
+inbound_threshold = 5
+outbound_threshold = 4
+rule_pack = ""
+shadow_pack = ""
+mode = "scoring"
+
+[response]
+enabled = true
+dry_run = false
+block_ttl_low_s = 300
+block_ttl_high_s = 3600
+max_block_ttl_s = 86400
+max_active_blocks = 10000
+never_block_cidrs = []
+
+[anomaly]
+enabled = true
+sample_every_n_flows = 10
+max_entries = 50000
+warmup_hours = 24
+alert_consecutive_windows = 3
+web_scan_detector = true
+
+[yara]
+enabled = true
+mode = "escalation_only"
+rules_dir = "/etc/phylax/yara"
+max_scan_bytes = 131072
+
+[admin]
+enabled = true
+listen = "127.0.0.1:9090"
+
+[ioc]
+path = ""

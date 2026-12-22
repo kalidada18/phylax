@@ -1,0 +1,24 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Runtime artifacts
+events.jsonl
+*.pcap
+*.pcapng
+
+# Local config (keep phylax.toml.example tracked)
+/phylax.toml
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Secrets
+.env
+.env.*

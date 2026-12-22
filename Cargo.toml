@@ -1,0 +1,15 @@
+[package]
+name = "phylax"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["yara"]
+yara = ["dep:yara-x"]
+
+[dependencies]
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+yara-x = { version = "1.25", optional = true }
