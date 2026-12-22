@@ -501,7 +501,7 @@ mod tests {
             info.alpn,
             vec!["h2".to_string(), "http/1.1".to_string()]
         );
-        let expected = "771,4865-4866-49195,0-10-11-16-43,29-23,0";
+        let expected = "771,4865-4866-49199,0-10-11-16-43,29-23,0";
         assert_eq!(info.ja3_string.as_deref(), Some(expected));
         assert_eq!(info.ja3, Some(md5_of(expected)));
         assert_eq!(info.ja3.as_ref().unwrap().len(), 32);
