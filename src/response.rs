@@ -267,6 +267,8 @@ fn response_event(ip: IpAddr, severity: Severity, signature_id: &str, signature_
         sport: 0,
         dport: 0,
         proto: 0,
+        flow_id: None,
+        community_id: None,
         http_method: None,
         http_uri: None,
         http_status: None,

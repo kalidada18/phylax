@@ -16,6 +16,18 @@ pub struct Config {
     pub ioc: IocConfig,
     pub sigma: SigmaConfig,
     pub output: OutputConfig,
+    #[serde(default)]
+    pub thresholds: Vec<ThresholdConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ThresholdConfig {
+    pub signature_id: String,
+    /// "by_src" | "by_dst" | "global"
+    pub track: String,
+    pub limit: u32,
+    pub seconds: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -199,6 +211,7 @@ pub struct SigmaConfig {
     pub enabled: bool,
     pub rules_dir: String,
     pub per_rule_rate_limit_per_min: u32,
+    pub max_state_entries: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -206,11 +219,25 @@ pub struct SigmaConfig {
 pub struct OutputConfig {
     /// Suricata fast.log-style alert file. Empty string disables it.
     pub alert_log: String,
+    /// Rotating JSONL event file (in addition to stdout). Empty string disables it.
+    pub event_log: String,
+    /// Rotate event_log after this many MiB (0 = never rotate).
+    pub rotate_mb: u64,
+    /// Number of compressed rotated event files to keep.
+    pub keep: usize,
+    /// UDP syslog target "host:port" for RFC 5424 alerts. Empty string disables it.
+    pub syslog: String,
 }
 
 impl Default for OutputConfig {
     fn default() -> Self {
-        OutputConfig { alert_log: "/var/log/phylax/alerts.log".to_string() }
+        OutputConfig {
+            alert_log: "/var/log/phylax/alerts.log".to_string(),
+            event_log: String::new(),
+            rotate_mb: 0,
+            keep: 4,
+            syslog: String::new(),
+        }
     }
 }
 
@@ -220,6 +247,7 @@ impl Default for SigmaConfig {
             enabled: true,
             rules_dir: "/etc/phylax/sigma".to_string(),
             per_rule_rate_limit_per_min: 100,
+            max_state_entries: 20_000,
         }
     }
 }
@@ -283,6 +311,17 @@ impl Config {
         }
         if self.admin.enabled && self.admin.listen.parse::<std::net::SocketAddr>().is_err() {
             errors.push("admin.listen must be a valid socket address".to_string());
+        }
+        if self.sigma.max_state_entries == 0 {
+            errors.push("sigma.max_state_entries must be >= 1".to_string());
+        }
+        for t in &self.thresholds {
+            if !matches!(t.track.as_str(), "by_src" | "by_dst" | "global") {
+                errors.push(format!("threshold {}: track must be by_src, by_dst, or global", t.signature_id));
+            }
+            if t.limit == 0 || t.seconds == 0 {
+                errors.push(format!("threshold {}: limit and seconds must be >= 1", t.signature_id));
+            }
         }
         errors
     }

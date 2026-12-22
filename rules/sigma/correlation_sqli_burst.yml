@@ -1,0 +1,16 @@
+title: Repeated SQL injection attempts from one source
+id: phylax-corr-sqli-burst
+status: experimental
+description: Three or more SQLi requests from one source within a minute
+level: critical
+tags:
+  - attack.t1190
+correlation:
+  type: event_count
+  rules:
+    - phylax-sigma-sqli
+  group-by:
+    - src_ip
+  timespan: 1m
+  condition:
+    gte: 3

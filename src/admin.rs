@@ -23,6 +23,10 @@ pub struct Counters {
     anomaly_hits: AtomicU64,
     rule_reloads: AtomicU64,
     ring_drops: AtomicU64,
+    incidents: AtomicU64,
+    event_drops: AtomicU64,
+    ioc_entries: AtomicU64,
+    active_blocks: AtomicU64,
 }
 
 impl Counters {
@@ -82,9 +86,33 @@ impl Counters {
     pub fn inc_ring_drops(&self) {
         Self::bump(&self.ring_drops);
     }
+    pub fn inc_incidents(&self) {
+        Self::bump(&self.incidents);
+    }
+    pub fn inc_event_drops(&self) {
+        Self::bump(&self.event_drops);
+    }
+    pub fn set_ioc_entries(&self, n: u64) {
+        self.ioc_entries.store(n, Ordering::Relaxed);
+    }
+    pub fn set_active_blocks(&self, n: u64) {
+        self.active_blocks.store(n, Ordering::Relaxed);
+    }
 
     pub fn get_packets(&self) -> u64 {
         self.packets.load(Ordering::Relaxed)
+    }
+    pub fn get_incidents(&self) -> u64 {
+        self.incidents.load(Ordering::Relaxed)
+    }
+    pub fn get_event_drops(&self) -> u64 {
+        self.event_drops.load(Ordering::Relaxed)
+    }
+    pub fn get_ioc_entries(&self) -> u64 {
+        self.ioc_entries.load(Ordering::Relaxed)
+    }
+    pub fn get_active_blocks(&self) -> u64 {
+        self.active_blocks.load(Ordering::Relaxed)
     }
 
     pub fn render_prometheus(&self) -> String {
@@ -108,6 +136,10 @@ impl Counters {
         m("phylax_anomaly_hits_total", "Anomaly alerts", "counter", self.anomaly_hits.load(r));
         m("phylax_rule_reloads_total", "Rule reloads", "counter", self.rule_reloads.load(r));
         m("phylax_ring_drops_total", "Capture ring drops", "counter", self.ring_drops.load(r));
+        m("phylax_incidents_total", "Incidents recorded", "counter", self.incidents.load(r));
+        m("phylax_event_drops_total", "Events dropped", "counter", self.event_drops.load(r));
+        m("phylax_ioc_entries", "Current IOC entries", "gauge", self.ioc_entries.load(r));
+        m("phylax_active_blocks", "Current active blocks", "gauge", self.active_blocks.load(r));
         m("phylax_stored_flows", "Current stored flows", "gauge", self.stored_flows.load(r));
         out
     }
@@ -122,14 +154,18 @@ fn push_metric(out: &mut String, name: &str, help: &str, kind: &str, value: u64)
 
 /// Pure request handler (testable): returns (status_code, content_type, body).
 /// Supports GET (and HEAD as GET) for:
-/// - "/health" -> 200 text/plain "ok\n"
+/// - "/health" -> 200 text/plain "ok version=<ver>\n"
 /// - "/ready"  -> 200 "ready\n" if ready.load(Ordering::Relaxed) else 503 "warming up\n"
 /// - "/metrics" -> 200 text/plain; version=0.0.4 Prometheus body from counters.render_prometheus()
 /// - anything else -> 404 text/plain "not found\n"
 pub fn handle_request(path: &str, counters: &Counters, ready: &AtomicBool) -> (u16, &'static str, String) {
     let path = path.split('?').next().unwrap_or(path);
     match path {
-        "/health" => (200, "text/plain", "ok\n".to_string()),
+        "/health" => (
+            200,
+            "text/plain",
+            format!("ok version={}\n", env!("CARGO_PKG_VERSION")),
+        ),
         "/ready" => {
             if ready.load(Ordering::Relaxed) {
                 (200, "text/plain", "ready\n".to_string())
@@ -221,6 +257,11 @@ mod tests {
         c.set_stored_flows(7);
         c.inc_blocks();
         c.inc_ring_drops();
+        c.inc_incidents();
+        c.inc_incidents();
+        c.inc_event_drops();
+        c.set_ioc_entries(42);
+        c.set_active_blocks(5);
         let body = c.render_prometheus();
         for line in [
             "# HELP phylax_packets_total Packets seen",
@@ -232,10 +273,22 @@ mod tests {
             "phylax_blocks_total 1",
             "phylax_ring_drops_total 1",
             "phylax_yara_skips_total 0",
+            "phylax_incidents_total 2",
+            "# TYPE phylax_incidents_total counter",
+            "phylax_event_drops_total 1",
+            "# TYPE phylax_event_drops_total counter",
+            "phylax_ioc_entries 42",
+            "# TYPE phylax_ioc_entries gauge",
+            "phylax_active_blocks 5",
+            "# TYPE phylax_active_blocks gauge",
         ] {
             assert!(body.contains(line), "missing {line:?} in:\n{body}");
         }
         assert_eq!(c.get_packets(), 2);
+        assert_eq!(c.get_incidents(), 2);
+        assert_eq!(c.get_event_drops(), 1);
+        assert_eq!(c.get_ioc_entries(), 42);
+        assert_eq!(c.get_active_blocks(), 5);
     }
 
     #[test]
@@ -243,7 +296,9 @@ mod tests {
         let c = Counters::new();
         let ready = AtomicBool::new(false);
         let (code, ct, body) = handle_request("/health", &c, &ready);
-        assert_eq!((code, ct, body.as_str()), (200, "text/plain", "ok\n"));
+        assert_eq!(code, 200);
+        assert_eq!(ct, "text/plain");
+        assert_eq!(body, format!("ok version={}\n", env!("CARGO_PKG_VERSION")));
 
         let (code, _, body) = handle_request("/ready", &c, &ready);
         assert_eq!(code, 503);

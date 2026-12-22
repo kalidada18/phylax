@@ -4,7 +4,7 @@ use crate::http::HttpRequest;
 use crate::packet::FlowKey;
 use regex::{Regex, RegexBuilder};
 use serde_yaml::{Mapping, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,7 +20,10 @@ pub struct SigmaMatch {
 
 pub struct SigmaEngine {
     rules: Vec<CompiledRule>,
+    correlations: Vec<CorrelationRule>,
     rate_limit_per_min: u32,
+    max_state_entries: usize,
+    total_state_entries: usize,
     suppressed: u64,
 }
 
@@ -28,7 +31,10 @@ impl SigmaEngine {
     pub fn empty() -> Self {
         SigmaEngine {
             rules: Vec::new(),
+            correlations: Vec::new(),
             rate_limit_per_min: 0,
+            max_state_entries: 20_000,
+            total_state_entries: 0,
             suppressed: 0,
         }
     }
@@ -38,10 +44,14 @@ impl SigmaEngine {
     /// Per-file/per-rule parse or regex errors => eprintln! warning, skip that rule (never fatal).
     pub fn from_config(cfg: &SigmaConfig) -> Result<Self, String> {
         let dir = cfg.rules_dir.trim();
+        let max_state_entries = cfg.max_state_entries.max(1);
         if dir.is_empty() {
             return Ok(SigmaEngine {
                 rules: Vec::new(),
+                correlations: Vec::new(),
                 rate_limit_per_min: cfg.per_rule_rate_limit_per_min,
+                max_state_entries,
+                total_state_entries: 0,
                 suppressed: 0,
             });
         }
@@ -97,12 +107,52 @@ impl SigmaEngine {
         }
         files.sort();
         let mut rules = Vec::new();
+        let mut pending = Vec::new();
         for f in &files {
-            load_file(f, &mut rules);
+            load_file(f, &mut rules, &mut pending);
+        }
+        let mut correlations = Vec::new();
+        for (path, p) in pending {
+            let mut indices = Vec::new();
+            let mut ok = true;
+            for r in &p.refs {
+                match rules
+                    .iter()
+                    .position(|rule| rule.meta.rule_id == *r || rule.meta.title == *r)
+                {
+                    Some(i) => indices.push(i),
+                    None => {
+                        eprintln!(
+                            "sigma: warning: skipping correlation rule '{}' in {}: referenced rule '{}' not found",
+                            p.meta.rule_id, path, r
+                        );
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            correlations.push(CorrelationRule {
+                meta: p.meta,
+                rule_indices: indices,
+                group_by: p.group_by,
+                timespan: p.timespan,
+                cond: p.cond,
+                threshold: p.threshold,
+                kind: p.kind,
+                groups: HashMap::new(),
+                window_start: Instant::now(),
+                window_count: 0,
+            });
         }
         Ok(SigmaEngine {
             rules,
+            correlations,
             rate_limit_per_min: cfg.per_rule_rate_limit_per_min,
+            max_state_entries,
+            total_state_entries: 0,
             suppressed: 0,
         })
     }
@@ -118,18 +168,20 @@ impl SigmaEngine {
     /// Evaluate all loaded rules against an event field map (lowercase keys, string values).
     /// Same rate limiting and dedupe semantics as `inspect`.
     pub fn inspect_fields(&mut self, fields: &HashMap<String, String>) -> Vec<SigmaMatch> {
-        if self.rules.is_empty() {
+        if self.rules.is_empty() && self.correlations.is_empty() {
             return Vec::new();
         }
         let now = Instant::now();
         let limit = self.rate_limit_per_min;
         let mut out = Vec::new();
         let mut suppressed_add = 0u64;
-        for rule in self.rules.iter_mut() {
+        let mut matched: HashSet<usize> = HashSet::new();
+        for (i, rule) in self.rules.iter_mut().enumerate() {
             let results: Vec<bool> = rule.selections.iter().map(|s| s.matches(fields)).collect();
             if !eval_cond(&rule.condition, &rule.names, &results) {
                 continue;
             }
+            matched.insert(i);
             if limit > 0 {
                 if now.duration_since(rule.window_start) >= Duration::from_secs(60) {
                     rule.window_start = now;
@@ -143,12 +195,142 @@ impl SigmaEngine {
             }
             out.push(rule.meta.clone());
         }
+        let max = self.max_state_entries;
+        let mut total = self.total_state_entries;
+        for corr in self.correlations.iter_mut() {
+            if !corr.rule_indices.iter().any(|i| matched.contains(i)) {
+                continue;
+            }
+            let kind = corr.kind;
+            let timespan = corr.timespan;
+            let (key, tuple) = match kind {
+                CorrKind::EventCount => {
+                    let mut key = String::new();
+                    let mut missing = false;
+                    for (n, f) in corr.group_by.iter().enumerate() {
+                        match fields.get(f) {
+                            Some(v) => {
+                                if n > 0 {
+                                    key.push('\x1f');
+                                }
+                                key.push_str(v);
+                            }
+                            None => {
+                                missing = true;
+                                break;
+                            }
+                        }
+                    }
+                    if missing {
+                        continue;
+                    }
+                    (key, Vec::new())
+                }
+                CorrKind::ValueCount => {
+                    // ponytail: Sigma value_count semantics approximated as distinct group-by tuples over a global sliding window.
+                    let mut t = Vec::with_capacity(corr.group_by.len());
+                    let mut missing = false;
+                    for f in &corr.group_by {
+                        match fields.get(f) {
+                            Some(v) => t.push(v.clone()),
+                            None => {
+                                missing = true;
+                                break;
+                            }
+                        }
+                    }
+                    if missing {
+                        continue;
+                    }
+                    (String::new(), t)
+                }
+            };
+            if !corr.groups.contains_key(&key) {
+                while total >= max && !corr.groups.is_empty() {
+                    // ponytail: O(n) scan for oldest last_seen; use a heap if group counts get large.
+                    let oldest = corr
+                        .groups
+                        .iter()
+                        .min_by_key(|(_, s)| s.last_seen)
+                        .map(|(k, _)| k.clone());
+                    if let Some(k) = oldest {
+                        if corr.groups.remove(&k).is_some() {
+                            total -= 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                corr.groups.insert(
+                    key.clone(),
+                    CorrGroupState {
+                        events: VecDeque::new(),
+                        distinct: HashMap::new(),
+                        last_seen: now,
+                    },
+                );
+                total += 1;
+            }
+            let fired = {
+                let st = match corr.groups.get_mut(&key) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                st.last_seen = now;
+                let count: u64 = match kind {
+                    CorrKind::EventCount => {
+                        st.events.push_back(now);
+                        while let Some(&front) = st.events.front() {
+                            if now.duration_since(front) > timespan {
+                                st.events.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        st.events.len() as u64
+                    }
+                    CorrKind::ValueCount => {
+                        st.distinct.insert(tuple, now);
+                        st.distinct
+                            .retain(|_, t| now.duration_since(*t) <= timespan);
+                        st.distinct.len() as u64
+                    }
+                };
+                match corr.cond {
+                    CorrCond::Gte => count >= corr.threshold,
+                    CorrCond::Gt => count > corr.threshold,
+                    CorrCond::Lte => count <= corr.threshold,
+                    CorrCond::Lt => count < corr.threshold,
+                    CorrCond::Eq => count == corr.threshold,
+                }
+            };
+            if !fired {
+                continue;
+            }
+            // Reset the group window so the next alert needs a fresh batch of events.
+            if corr.groups.remove(&key).is_some() {
+                total -= 1;
+            }
+            if limit > 0 {
+                if now.duration_since(corr.window_start) >= Duration::from_secs(60) {
+                    corr.window_start = now;
+                    corr.window_count = 0;
+                }
+                if corr.window_count >= limit {
+                    suppressed_add += 1;
+                    continue;
+                }
+                corr.window_count += 1;
+            }
+            out.push(corr.meta.clone());
+        }
+        self.total_state_entries = total;
         self.suppressed += suppressed_add;
         out
     }
 
     pub fn rule_count(&self) -> usize {
-        self.rules.len()
+        self.rules.len() + self.correlations.len()
     }
 
     pub fn suppressed_count(&self) -> u64 {
@@ -163,6 +345,50 @@ struct CompiledRule {
     condition: Cond,
     window_start: Instant,
     window_count: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CorrKind {
+    EventCount,
+    ValueCount,
+}
+
+#[derive(Clone, Copy)]
+enum CorrCond {
+    Gte,
+    Gt,
+    Lte,
+    Lt,
+    Eq,
+}
+
+struct CorrGroupState {
+    events: VecDeque<Instant>,
+    distinct: HashMap<Vec<String>, Instant>,
+    last_seen: Instant,
+}
+
+struct CorrelationRule {
+    meta: SigmaMatch,
+    rule_indices: Vec<usize>,
+    group_by: Vec<String>,
+    timespan: Duration,
+    cond: CorrCond,
+    threshold: u64,
+    kind: CorrKind,
+    groups: HashMap<String, CorrGroupState>,
+    window_start: Instant,
+    window_count: u32,
+}
+
+struct PendingCorrelation {
+    meta: SigmaMatch,
+    refs: Vec<String>,
+    group_by: Vec<String>,
+    timespan: Duration,
+    cond: CorrCond,
+    threshold: u64,
+    kind: CorrKind,
 }
 
 struct Selection {
@@ -631,7 +857,11 @@ const NON_HTTP_CATEGORIES: &[&str] = &[
     "windows",
 ];
 
-fn load_file(path: &Path, out: &mut Vec<CompiledRule>) {
+fn load_file(
+    path: &Path,
+    out: &mut Vec<CompiledRule>,
+    pending: &mut Vec<(String, PendingCorrelation)>,
+) {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
@@ -660,24 +890,24 @@ fn load_file(path: &Path, out: &mut Vec<CompiledRule>) {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("unnamed");
+    if map_get(map, "correlation").is_some() {
+        match parse_correlation(map, stem) {
+            Ok(p) => pending.push((path.display().to_string(), p)),
+            Err(e) => eprintln!(
+                "sigma: warning: skipping correlation rule in {}: {}",
+                path.display(),
+                e
+            ),
+        }
+        return;
+    }
     match parse_rule(map, stem) {
         Ok(rule) => out.push(rule),
         Err(e) => eprintln!("sigma: warning: skipping rule in {}: {}", path.display(), e),
     }
 }
 
-fn parse_rule(map: &Mapping, file_stem: &str) -> Result<CompiledRule, String> {
-    if let Some(ls) = map_get(map, "logsource") {
-        if let Some(lsm) = ls.as_mapping() {
-            if let Some(cat) = map_get(lsm, "category").and_then(|v| v.as_str()) {
-                let lc = cat.trim().to_ascii_lowercase();
-                if NON_HTTP_CATEGORIES.contains(&lc.as_str()) {
-                    return Err(format!("non-HTTP logsource category '{}'", cat));
-                }
-            }
-        }
-    }
-
+fn parse_meta(map: &Mapping, file_stem: &str) -> SigmaMatch {
     let title_raw = map_get(map, "title")
         .and_then(|v| v.as_str())
         .unwrap_or("");
@@ -737,6 +967,132 @@ fn parse_rule(map: &Mapping, file_stem: &str) -> Result<CompiledRule, String> {
         }
     }
 
+    SigmaMatch {
+        rule_id: id,
+        title,
+        severity,
+        description,
+        mitre_technique: mitre,
+    }
+}
+
+fn parse_timespan(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num, mult) = match s.as_bytes()[s.len() - 1] {
+        b's' => (&s[..s.len() - 1], 1u64),
+        b'm' => (&s[..s.len() - 1], 60),
+        b'h' => (&s[..s.len() - 1], 3600),
+        b'd' => (&s[..s.len() - 1], 86400),
+        _ => (s, 1),
+    };
+    let n: u64 = num.trim().parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    n.checked_mul(mult).map(Duration::from_secs)
+}
+
+fn parse_correlation(map: &Mapping, file_stem: &str) -> Result<PendingCorrelation, String> {
+    let meta = parse_meta(map, file_stem);
+    let corr = map_get(map, "correlation")
+        .and_then(|v| v.as_mapping())
+        .ok_or_else(|| "correlation is not a mapping".to_string())?;
+    let kind = match map_get(corr, "type").and_then(|v| v.as_str()).map(|s| s.trim()) {
+        Some("event_count") => CorrKind::EventCount,
+        Some("value_count") => CorrKind::ValueCount,
+        Some(other) => return Err(format!("unknown correlation type '{}'", other)),
+        None => return Err("missing correlation.type".to_string()),
+    };
+    let rules_val = map_get(corr, "rules")
+        .and_then(|v| v.as_sequence())
+        .ok_or_else(|| "missing correlation.rules list".to_string())?;
+    let mut refs = Vec::new();
+    for r in rules_val {
+        match scalar_to_string(r) {
+            Some(s) if !s.trim().is_empty() => refs.push(s.trim().to_string()),
+            _ => return Err("invalid correlation.rules entry".to_string()),
+        }
+    }
+    if refs.is_empty() {
+        return Err("empty correlation.rules".to_string());
+    }
+    let mut group_by = Vec::new();
+    match map_get(corr, "group-by") {
+        None | Some(Value::Null) => {}
+        Some(Value::Sequence(seq)) => {
+            for g in seq {
+                match g.as_str() {
+                    Some(s) if !s.trim().is_empty() => {
+                        group_by.push(s.trim().to_ascii_lowercase())
+                    }
+                    _ => return Err("invalid correlation.group-by entry".to_string()),
+                }
+            }
+        }
+        Some(_) => return Err("correlation.group-by must be a list".to_string()),
+    }
+    let ts_str = map_get(corr, "timespan")
+        .and_then(scalar_to_string)
+        .ok_or_else(|| "missing correlation.timespan".to_string())?;
+    let timespan = parse_timespan(&ts_str)
+        .ok_or_else(|| format!("invalid correlation.timespan '{}'", ts_str))?;
+    let cond_map = map_get(corr, "condition")
+        .and_then(|v| v.as_mapping())
+        .ok_or_else(|| "missing correlation.condition mapping".to_string())?;
+    let mut parsed: Option<(CorrCond, u64)> = None;
+    for (k, v) in cond_map.iter() {
+        let key = match k {
+            Value::String(s) => s.trim(),
+            _ => return Err("non-string correlation.condition key".to_string()),
+        };
+        let op = match key {
+            "gte" => CorrCond::Gte,
+            "gt" => CorrCond::Gt,
+            "lte" => CorrCond::Lte,
+            "lt" => CorrCond::Lt,
+            "eq" => CorrCond::Eq,
+            other => return Err(format!("unknown correlation.condition '{}'", other)),
+        };
+        let thr_s = scalar_to_string(v)
+            .ok_or_else(|| "non-scalar correlation.condition threshold".to_string())?;
+        let thr: u64 = thr_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid correlation.condition threshold '{}'", thr_s))?;
+        if parsed.is_some() {
+            return Err("correlation.condition must have exactly one key".to_string());
+        }
+        parsed = Some((op, thr));
+    }
+    let (cond, threshold) = parsed.ok_or_else(|| "empty correlation.condition".to_string())?;
+    Ok(PendingCorrelation {
+        meta,
+        refs,
+        group_by,
+        timespan,
+        cond,
+        threshold,
+        kind,
+    })
+}
+
+fn parse_rule(map: &Mapping, file_stem: &str) -> Result<CompiledRule, String> {
+    if let Some(ls) = map_get(map, "logsource") {
+        if let Some(lsm) = ls.as_mapping() {
+            if let Some(cat) = map_get(lsm, "category").and_then(|v| v.as_str()) {
+                let lc = cat.trim().to_ascii_lowercase();
+                if NON_HTTP_CATEGORIES.contains(&lc.as_str()) {
+                    return Err(format!("non-HTTP logsource category '{}'", cat));
+                }
+            }
+        }
+    }
+
+    let meta = parse_meta(map, file_stem);
+
     let detection = map_get(map, "detection")
         .and_then(|v| v.as_mapping())
         .ok_or_else(|| "missing detection mapping".to_string())?;
@@ -776,13 +1132,7 @@ fn parse_rule(map: &Mapping, file_stem: &str) -> Result<CompiledRule, String> {
     validate_cond(&cond, &names).map_err(|e| format!("condition error: {}", e))?;
 
     Ok(CompiledRule {
-        meta: SigmaMatch {
-            rule_id: id,
-            title,
-            severity,
-            description,
-            mitre_technique: mitre,
-        },
+        meta,
         names,
         selections,
         condition: cond,
@@ -906,6 +1256,7 @@ mod tests {
             enabled: true,
             rules_dir: dir.to_string_lossy().into_owned(),
             per_rule_rate_limit_per_min: limit,
+            max_state_entries: 20_000,
         }
     }
 
@@ -1345,6 +1696,7 @@ detection:
             enabled: true,
             rules_dir: String::new(),
             per_rule_rate_limit_per_min: 0,
+            max_state_entries: 20_000,
         };
         let eng = SigmaEngine::from_config(&empty_cfg).unwrap();
         assert_eq!(eng.rule_count(), 0);
@@ -1462,6 +1814,194 @@ detection:
         assert!(limited.inspect_fields(&only_sni).is_empty());
         assert_eq!(limited.suppressed_count(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn correlation_event_count_fires_and_resets() {
+        let dir = tmp_dir("corr");
+        write_rule(
+            &dir,
+            "scan.yml",
+            r#"
+title: Scanner UA
+id: phylax-sigma-testscan
+level: high
+detection:
+  selection:
+    cs-User-Agent|contains: scanner
+  condition: selection
+"#,
+        );
+        write_rule(
+            &dir,
+            "corr.yml",
+            r#"
+title: Many scans
+id: corr-1
+level: low
+correlation:
+  type: event_count
+  rules:
+    - phylax-sigma-testscan
+  group-by:
+    - src_ip
+  timespan: 1m
+  condition:
+    gte: 3
+"#,
+        );
+        let mut eng = SigmaEngine::from_config(&cfg_for(&dir, 0)).unwrap();
+        assert_eq!(eng.rule_count(), 2);
+        let mut f = HashMap::new();
+        f.insert("cs-user-agent".to_string(), "scanner".to_string());
+        f.insert("src_ip".to_string(), "1.2.3.4".to_string());
+        let has_corr = |m: &Vec<SigmaMatch>| m.iter().any(|x| x.rule_id == "corr-1");
+        assert!(!has_corr(&eng.inspect_fields(&f)));
+        assert!(!has_corr(&eng.inspect_fields(&f)));
+        let m3 = eng.inspect_fields(&f);
+        let c = m3.iter().find(|x| x.rule_id == "corr-1").unwrap();
+        assert_eq!(c.severity, Severity::Low);
+        assert_eq!(c.title, "Many scans");
+        // Window reset: next event starts fresh, does not re-fire.
+        assert!(!has_corr(&eng.inspect_fields(&f)));
+        // Different src_ip gets its own group.
+        let mut other = f.clone();
+        other.insert("src_ip".to_string(), "5.6.7.8".to_string());
+        assert!(!has_corr(&eng.inspect_fields(&other)));
+        assert!(!has_corr(&eng.inspect_fields(&other)));
+        assert!(has_corr(&eng.inspect_fields(&other)));
+        // First group had 1 event after reset; two more reaches 3 and fires again.
+        assert!(!has_corr(&eng.inspect_fields(&f)));
+        assert!(has_corr(&eng.inspect_fields(&f)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn correlation_value_count_distinct_values() {
+        let dir = tmp_dir("corrvalue");
+        write_rule(
+            &dir,
+            "scan.yml",
+            r#"
+title: Scanner UA
+id: phylax-sigma-testscan
+detection:
+  selection:
+    cs-User-Agent|contains: scanner
+  condition: selection
+"#,
+        );
+        write_rule(
+            &dir,
+            "corr.yml",
+            r#"
+title: Many distinct URIs
+id: corr-vc
+correlation:
+  type: value_count
+  rules:
+    - phylax-sigma-testscan
+  group-by:
+    - cs-uri-stem
+  timespan: 1m
+  condition:
+    gte: 2
+"#,
+        );
+        let mut eng = SigmaEngine::from_config(&cfg_for(&dir, 0)).unwrap();
+        assert_eq!(eng.rule_count(), 2);
+        let mut f = HashMap::new();
+        f.insert("cs-user-agent".to_string(), "scanner".to_string());
+        f.insert("cs-uri-stem".to_string(), "/a".to_string());
+        let has_corr = |m: &Vec<SigmaMatch>| m.iter().any(|x| x.rule_id == "corr-vc");
+        assert!(!has_corr(&eng.inspect_fields(&f)));
+        // Same URI again: still 1 distinct value.
+        assert!(!has_corr(&eng.inspect_fields(&f)));
+        f.insert("cs-uri-stem".to_string(), "/b".to_string());
+        assert!(has_corr(&eng.inspect_fields(&f)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn correlation_bad_or_missing_ref_skipped() {
+        let dir = tmp_dir("corrbad");
+        write_rule(
+            &dir,
+            "scan.yml",
+            r#"
+title: Scanner UA
+id: phylax-sigma-testscan
+detection:
+  selection:
+    cs-User-Agent|contains: scanner
+  condition: selection
+"#,
+        );
+        write_rule(
+            &dir,
+            "missing-ref.yml",
+            r#"
+title: Missing ref
+id: corr-missing
+correlation:
+  type: event_count
+  rules: [nope-rule]
+  timespan: 1m
+  condition:
+    gte: 1
+"#,
+        );
+        write_rule(
+            &dir,
+            "bad-timespan.yml",
+            r#"
+title: Bad timespan
+id: corr-bad-ts
+correlation:
+  type: event_count
+  rules: [phylax-sigma-testscan]
+  timespan: banana
+  condition:
+    gte: 1
+"#,
+        );
+        write_rule(
+            &dir,
+            "bad-condition.yml",
+            r#"
+title: Bad condition
+id: corr-bad-cond
+correlation:
+  type: event_count
+  rules: [phylax-sigma-testscan]
+  timespan: 1m
+  condition:
+    gte: notanumber
+"#,
+        );
+        write_rule(
+            &dir,
+            "bad-type.yml",
+            r#"
+title: Bad type
+id: corr-bad-type
+correlation:
+  type: bogus_count
+  rules: [phylax-sigma-testscan]
+  timespan: 1m
+  condition:
+    gte: 1
+"#,
+        );
+        let mut eng = SigmaEngine::from_config(&cfg_for(&dir, 0)).unwrap();
+        assert_eq!(eng.rule_count(), 1);
+        let mut f = HashMap::new();
+        f.insert("cs-user-agent".to_string(), "scanner".to_string());
+        for _ in 0..3 {
+            let m = eng.inspect_fields(&f);
+            assert!(m.iter().all(|x| x.rule_id == "phylax-sigma-testscan"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

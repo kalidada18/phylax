@@ -1,0 +1,16 @@
+title: Repeated scanner requests from one source
+id: phylax-corr-scan-burst
+status: experimental
+description: Five or more scanner-UA requests from one source within a minute
+level: high
+tags:
+  - attack.t1595
+correlation:
+  type: event_count
+  rules:
+    - phylax-sigma-scanner-ua
+  group-by:
+    - src_ip
+  timespan: 1m
+  condition:
+    gte: 5

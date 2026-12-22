@@ -214,6 +214,7 @@ fn sigma_engine() -> SigmaEngine {
         enabled: true,
         rules_dir: sigma_dir(),
         per_rule_rate_limit_per_min: 0,
+        max_state_entries: 20_000,
     };
     SigmaEngine::from_config(&cfg).expect("bundled Sigma pack must load")
 }

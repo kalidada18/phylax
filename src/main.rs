@@ -4,6 +4,7 @@ mod body;
 mod capture;
 mod config;
 mod content;
+mod correlate;
 mod dns;
 mod engine;
 mod event;
@@ -30,6 +31,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,9 +40,10 @@ use admin::Counters;
 use anomaly::{AnomalyEngine, AnomalyHit};
 use capture::open_capture;
 use config::Config;
+use correlate::{community_id, flow_id, Correlator};
 use dns::{parse_dns, qtype_name, DnsEvent};
 use engine::WebEngine;
-use event::{now_ms, Event, EventSink, Severity};
+use event::{now_ms, Event, EventSink, Severity, ThresholdRule, ThresholdTrack};
 use http::{validate_request, HttpLimits, HttpRequest, HttpResponse, ValidationIssue};
 use ioc::IocSet;
 use packet::{parse_frame, FlowKey, PacketInfo};
@@ -139,15 +142,16 @@ struct Shared {
     cfg: Config,
     limits: HttpLimits,
     engine: RwLock<Arc<WebEngine>>,
-    ioc: Arc<IocSet>,
+    ioc: RwLock<Arc<IocSet>>,
     anomaly: Mutex<AnomalyEngine>,
     sigma: Mutex<Option<SigmaEngine>>,
-    yara: Option<Mutex<YaraEngine>>,
-    response: Option<Mutex<ResponseOrchestrator>>,
-    sink: Mutex<EventSink>,
+    yara: Mutex<Option<YaraEngine>>,
     counters: Arc<Counters>,
     learn: Option<Mutex<HashMap<u32, u64>>>,
+    events: SyncSender<Event>,
 }
+
+const EVENT_QUEUE_CAP: usize = 8192;
 
 fn base_event(key: &FlowKey) -> Event {
     Event {
@@ -161,6 +165,8 @@ fn base_event(key: &FlowKey) -> Event {
         sport: key.sport,
         dport: key.dport,
         proto: key.proto,
+        flow_id: Some(flow_id(key)),
+        community_id: Some(community_id(key)),
         http_method: None,
         http_uri: None,
         http_status: None,
@@ -174,14 +180,10 @@ fn base_event(key: &FlowKey) -> Event {
 }
 
 fn emit(shared: &Shared, ev: Event) {
-    let printed = {
-        let mut sink = shared.sink.lock().unwrap();
-        sink.emit(ev)
-    };
-    if printed {
-        shared.counters.inc_events_emitted();
-    } else {
-        shared.counters.inc_events_deduped();
+    match shared.events.try_send(ev) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => shared.counters.inc_event_drops(),
+        Err(mpsc::TrySendError::Disconnected(_)) => {}
     }
 }
 
@@ -214,19 +216,6 @@ fn emit_anomaly(shared: &Shared, key: &FlowKey, req: Option<&HttpRequest>, hit: 
     emit(shared, ev);
 }
 
-fn maybe_block(shared: &Shared, key: &FlowKey, severity: Severity, category: &str) {
-    if let Some(resp) = &shared.response {
-        let mut r = resp.lock().unwrap();
-        let mut s = shared.sink.lock().unwrap();
-        let blocked = r.on_event(key, severity, category, &mut s);
-        drop(s);
-        drop(r);
-        if blocked {
-            shared.counters.inc_blocks();
-        }
-    }
-}
-
 fn scan_yara_body(
     shared: &Shared,
     key: &FlowKey,
@@ -235,10 +224,6 @@ fn scan_yara_body(
     body: &[u8],
     escalated: bool,
 ) {
-    let yara_mutex = match &shared.yara {
-        Some(y) => y,
-        None => return,
-    };
     if body.is_empty() {
         return;
     }
@@ -250,8 +235,11 @@ fn scan_yara_body(
         return;
     }
     let hits = {
-        let mut y = yara_mutex.lock().unwrap();
-        y.scan(body)
+        let mut guard = shared.yara.lock().unwrap();
+        match guard.as_mut() {
+            Some(y) => y.scan(body),
+            None => return,
+        }
     };
     for hit in hits {
         shared.counters.inc_yara_hits();
@@ -310,7 +298,6 @@ fn handle_messages(shared: &Shared, msgs: Vec<TrackedMessage>) {
                             ev.signature_id = m.rule_id.to_string();
                             ev.signature_name = format!("{} [{}]", m.message, m.target);
                             emit(shared, ev);
-                            maybe_block(shared, &key, m.severity, "web_attack");
                         }
                     }
                     for m in eng.inspect_shadow(&req) {
@@ -362,7 +349,6 @@ fn emit_sigma_matches(
         ev.signature_name = m.title;
         ev.mitre_technique = m.mitre_technique;
         emit(shared, ev);
-        maybe_block(shared, key, m.severity, "sigma");
     }
 }
 
@@ -386,7 +372,6 @@ fn handle_response(shared: &Shared, key: &FlowKey, req: Option<&HttpRequest>, re
                     ev.signature_id = m.rule_id.to_string();
                     ev.signature_name = format!("{} [{}]", m.message, m.target);
                     emit(shared, ev);
-                    maybe_block(shared, key, m.severity, "web_attack");
                 }
             }
         }
@@ -463,7 +448,11 @@ fn json_opt_str(s: &Option<String>) -> String {
 }
 
 fn emit_domain_ioc(shared: &Shared, key: &FlowKey, name: &str, detail: &str) {
-    if let Some(entry) = shared.ioc.lookup_domain(name) {
+    let found = {
+        let ioc = shared.ioc.read().unwrap();
+        ioc.lookup_domain(name).cloned()
+    };
+    if let Some(entry) = found {
         shared.counters.inc_ioc_hits();
         let mut ev = base_event(key);
         ev.severity = Severity::High;
@@ -476,7 +465,6 @@ fn emit_domain_ioc(shared: &Shared, key: &FlowKey, name: &str, detail: &str) {
         };
         ev.mitre_technique = entry.technique.clone();
         emit(shared, ev);
-        maybe_block(shared, key, Severity::High, "ioc");
     }
 }
 
@@ -581,11 +569,12 @@ fn handle_tls(shared: &Shared, key: &FlowKey, hs: TlsHandshake) {
 }
 
 fn check_ioc(shared: &Shared, key: &FlowKey) {
-    if shared.ioc.len() == 0 {
+    let ioc = shared.ioc.read().unwrap().clone();
+    if ioc.len() == 0 {
         return;
     }
     for (ip, side) in [(key.src, "src"), (key.dst, "dst")] {
-        if let Some(entry) = shared.ioc.lookup(ip) {
+        if let Some(entry) = ioc.lookup(ip) {
             shared.counters.inc_ioc_hits();
             let mut ev = base_event(key);
             ev.severity = Severity::High;
@@ -599,9 +588,6 @@ fn check_ioc(shared: &Shared, key: &FlowKey) {
             ev.mitre_technique = entry.technique.clone();
             emit(shared, ev);
         }
-    }
-    if shared.ioc.lookup(key.src).is_some() {
-        maybe_block(shared, key, Severity::High, "ioc");
     }
 }
 
@@ -805,6 +791,155 @@ fn run_doctor(cfg: &Config, config_path: Option<&Path>) {
     );
 }
 
+struct Router {
+    shared: Arc<Shared>,
+    sink: EventSink,
+    response: Option<ResponseOrchestrator>,
+    correlator: Correlator,
+    rx: Receiver<Event>,
+}
+
+impl Router {
+    fn sweep(&mut self) {
+        if let Some(resp) = &mut self.response {
+            resp.sweep(&mut self.sink);
+            self.shared.counters.set_active_blocks(resp.active_blocks() as u64);
+        }
+        self.correlator.evict_idle();
+    }
+
+    fn route(&mut self, ev: Event) {
+        let key = FlowKey {
+            src: ev.src,
+            dst: ev.dst,
+            sport: ev.sport,
+            dport: ev.dport,
+            proto: ev.proto,
+        };
+        let category = ev.category.clone();
+        let severity = ev.severity;
+        let method = ev.http_method.clone();
+        let uri = ev.http_uri.clone();
+
+        if let Some(hit) = self
+            .correlator
+            .observe(ev.src, &ev.source_engine, &ev.category, ev.severity)
+        {
+            let mut inc = base_event(&key);
+            inc.severity = Severity::High;
+            inc.category = "incident".to_string();
+            inc.source_engine = "correlator".to_string();
+            inc.http_method = method;
+            inc.http_uri = uri;
+            inc.signature_id = "incident.multi_signal".to_string();
+            inc.signature_name = format!(
+                "Correlated incident: engines {} (score {})",
+                hit.engines.join("+"),
+                hit.score
+            );
+            self.shared.counters.inc_incidents();
+            if self.sink.emit(inc) {
+                self.shared.counters.inc_events_emitted();
+            }
+        }
+
+        let printed = self.sink.emit(ev);
+        if printed {
+            self.shared.counters.inc_events_emitted();
+        } else {
+            self.shared.counters.inc_events_deduped();
+            return;
+        }
+        if matches!(category.as_str(), "web_attack" | "ioc" | "sigma") {
+            if let Some(resp) = &mut self.response {
+                if resp.on_event(&key, severity, &category, &mut self.sink) {
+                    self.shared.counters.inc_blocks();
+                }
+                self.shared.counters.set_active_blocks(resp.active_blocks() as u64);
+            }
+        }
+    }
+
+    fn run(mut self) {
+        self.sweep();
+        loop {
+            match self.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ev) => self.route(ev),
+                Err(RecvTimeoutError::Timeout) => self.sweep(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+}
+
+fn threshold_rules(cfg: &Config) -> Vec<ThresholdRule> {
+    cfg.thresholds
+        .iter()
+        .map(|t| ThresholdRule {
+            signature_id: t.signature_id.clone(),
+            track: match t.track.as_str() {
+                "by_src" => ThresholdTrack::BySrc,
+                "by_dst" => ThresholdTrack::ByDst,
+                _ => ThresholdTrack::Global,
+            },
+            limit: t.limit,
+            seconds: t.seconds,
+        })
+        .collect()
+}
+
+fn build_sink(cfg: &Config) -> EventSink {
+    let mut sink = EventSink::new(
+        DEDUPE_WINDOW,
+        env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string()),
+        env!("CARGO_PKG_VERSION").to_string(),
+        "crs-subset-v1".to_string(),
+    );
+    sink.set_thresholds(threshold_rules(cfg));
+    if !cfg.output.alert_log.is_empty() {
+        match sink.set_alert_log(Path::new(&cfg.output.alert_log)) {
+            Ok(()) => eprintln!("phylax: alert log (fast.log format) -> {}", cfg.output.alert_log),
+            Err(e) => eprintln!("phylax: alert log {}: {} (disabled)", cfg.output.alert_log, e),
+        }
+    }
+    if !cfg.output.event_log.is_empty() {
+        match sink.set_file_sink(Path::new(&cfg.output.event_log), cfg.output.rotate_mb, cfg.output.keep) {
+            Ok(()) => eprintln!(
+                "phylax: event log -> {} (rotate {} MiB, keep {})",
+                cfg.output.event_log, cfg.output.rotate_mb, cfg.output.keep
+            ),
+            Err(e) => eprintln!("phylax: event log {}: {} (disabled)", cfg.output.event_log, e),
+        }
+    }
+    if !cfg.output.syslog.is_empty() {
+        match sink.set_syslog(&cfg.output.syslog) {
+            Ok(()) => eprintln!("phylax: syslog -> {}", cfg.output.syslog),
+            Err(e) => eprintln!("phylax: syslog {}: {} (disabled)", cfg.output.syslog, e),
+        }
+    }
+    sink
+}
+
+fn load_yara_engine(cfg: &Config) -> Option<YaraEngine> {
+    if !cfg.yara.enabled {
+        return None;
+    }
+    match YaraEngine::from_config(&cfg.yara) {
+        Ok(y) if !y.is_empty() => {
+            eprintln!("phylax: yara loaded {} rules", y.rule_count());
+            Some(y)
+        }
+        Ok(_) => {
+            eprintln!("phylax: yara: no rules loaded from {}; yara disabled", cfg.yara.rules_dir);
+            None
+        }
+        Err(e) => {
+            eprintln!("phylax: yara load failed: {}; continuing without yara", e);
+            None
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut config_path: Option<PathBuf> = None;
@@ -888,44 +1023,8 @@ fn main() {
 
     let ioc = load_iocs(&cfg);
 
-    let yara = if cfg.yara.enabled {
-        match YaraEngine::from_config(&cfg.yara) {
-            Ok(y) if !y.is_empty() => {
-                eprintln!("phylax: yara loaded {} rules", y.rule_count());
-                Some(Mutex::new(y))
-            }
-            Ok(_) => {
-                eprintln!("phylax: yara: no rules loaded from {}; yara disabled", cfg.yara.rules_dir);
-                None
-            }
-            Err(e) => {
-                eprintln!("phylax: yara load failed: {}; continuing without yara", e);
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let response = if cfg.response.enabled && !learn {
-        let backend: Box<dyn BlockBackend> = Box::new(NftBackend::new(cfg.response.dry_run));
-        Some(Mutex::new(ResponseOrchestrator::new(cfg.response.clone(), vec![], backend)))
-    } else {
-        None
-    };
-
-    let mut sink = EventSink::new(
-        DEDUPE_WINDOW,
-        env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string()),
-        env!("CARGO_PKG_VERSION").to_string(),
-        "crs-subset-v1".to_string(),
-    );
-    if !cfg.output.alert_log.is_empty() {
-        match sink.set_alert_log(Path::new(&cfg.output.alert_log)) {
-            Ok(()) => eprintln!("phylax: alert log (fast.log format) -> {}", cfg.output.alert_log),
-            Err(e) => eprintln!("phylax: alert log {}: {} (disabled)", cfg.output.alert_log, e),
-        }
-    }
+    let yara = load_yara_engine(&cfg);
+    counters.set_ioc_entries(ioc.len() as u64);
 
     let limits = HttpLimits {
         max_header_count: cfg.http.max_header_count,
@@ -936,19 +1035,34 @@ fn main() {
         max_decompressed_bytes: cfg.http.max_decompressed_bytes,
     };
 
+    let (tx, rx) = mpsc::sync_channel::<Event>(EVENT_QUEUE_CAP);
     let shared = Arc::new(Shared {
         cfg: cfg.clone(),
         limits,
         engine: RwLock::new(engine),
-        ioc: Arc::new(ioc),
+        ioc: RwLock::new(Arc::new(ioc)),
         anomaly: Mutex::new(AnomalyEngine::new(&cfg.anomaly)),
         sigma: Mutex::new(load_sigma_engine(&cfg)),
-        yara,
-        response,
-        sink: Mutex::new(sink),
+        yara: Mutex::new(yara),
         counters: counters.clone(),
         learn: if learn { Some(Mutex::new(HashMap::new())) } else { None },
+        events: tx,
     });
+
+    let response = if cfg.response.enabled && !learn {
+        let backend: Box<dyn BlockBackend> = Box::new(NftBackend::new(cfg.response.dry_run));
+        Some(ResponseOrchestrator::new(cfg.response.clone(), vec![], backend))
+    } else {
+        None
+    };
+    let router = Router {
+        shared: shared.clone(),
+        sink: build_sink(&cfg),
+        response,
+        correlator: Correlator::new(50_000),
+        rx,
+    };
+    thread::spawn(move || router.run());
 
     let iface = cfg.capture.interface.clone();
     let workers = cfg.capture.workers.max(1);
@@ -1007,11 +1121,11 @@ fn main() {
                 Err(e) => eprintln!("phylax: rule reload failed: {}; keeping previous rules", e),
             }
             *shared.sigma.lock().unwrap() = load_sigma_engine(&shared.cfg);
-        }
-        if let Some(resp) = &shared.response {
-            let mut r = resp.lock().unwrap();
-            let mut s = shared.sink.lock().unwrap();
-            r.sweep(&mut s);
+            *shared.yara.lock().unwrap() = load_yara_engine(&shared.cfg);
+            let new_ioc = load_iocs(&shared.cfg);
+            shared.counters.set_ioc_entries(new_ioc.len() as u64);
+            *shared.ioc.write().unwrap() = Arc::new(new_ioc);
+            eprintln!("phylax: reloaded sigma, yara and IOC feeds");
         }
         {
             let mut a = shared.anomaly.lock().unwrap();

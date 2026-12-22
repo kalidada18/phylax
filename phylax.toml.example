@@ -67,3 +67,16 @@ per_rule_rate_limit_per_min = 100
 [output]
 # Suricata fast.log-style alert file; empty string disables
 alert_log = "/var/log/phylax/alerts.log"
+# Rotating JSONL event file (in addition to stdout); empty string disables
+event_log = "/var/log/phylax/events.jsonl"
+rotate_mb = 64
+keep = 4
+# UDP syslog target "host:port" (RFC 5424 alerts); empty string disables
+syslog = ""
+
+# Suricata-style per-signature alert thresholds (optional)
+# [[thresholds]]
+# signature_id = "942100"
+# track = "by_src"      # by_src | by_dst | global
+# limit = 5
+# seconds = 60
