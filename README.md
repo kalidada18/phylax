@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="phylax.png" alt="Phylax" width="240">
+  <img src="phylax.jpeg" alt="Phylax" width="240">
 </p>
 
 <p align="center">
