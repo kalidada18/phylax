@@ -1,100 +1,145 @@
 <p align="center">
-  <img src="phylax.jpeg" alt="Phylax" width="240">
+  <img src="phylax.jpeg" alt="Phylax" width="260">
 </p>
 
 <p align="center">
   <strong>Host NDR sensor with web application attack detection, written in Rust.</strong><br>
-  Captures traffic on a Linux host, understands HTTP, detects attacks, and can block the source.
+  Captures traffic on a Linux host, understands HTTP, TLS, DNS and HTTP/2, correlates signals from
+  four detection engines, and can block the source — in one binary, with no C/C++ runtime.
 </p>
 
 ---
 
-Phylax watches traffic on a server or mirror port. It reassembles TCP flows, parses HTTP/1
-requests, and runs several detection layers against them — from rule-based web attack
-detection to IOC matching, payload scanning, and behavioral anomaly detection. Events and
-flow records go out as JSONL on stdout; high-confidence detections can turn into timed
-nftables blocks without taking the host offline.
+Phylax sits on a public-facing server or a mirror port. It reassembles TCP flows, decodes
+HTTP bodies, parses protocol metadata, and runs layered detection against everything it sees.
+Alerts are structured JSONL and Suricata-style fast.log lines; qualifying detections can become
+timed nftables blocks under enforced safety rails.
 
-Everything is in one binary, with no C/C++ runtime dependencies.
+Attacker-controlled state — flows, streams, bodies, parser scratch, rule state, blocks — is
+bounded everywhere with an explicit overflow policy. Malicious traffic cannot grow the sensor
+out of memory, and every drop, suppression, refusal and block is counted or audited.
 
-## How it works
+## Pipeline
 
 ```
- NIC ─► capture (AF_PACKET, fanout workers)
-          └─► TCP reassembly ─► HTTP/1 parse + validation
-                ├─► web rules (CRS-subset .conf packs)
-                ├─► IOC lookup (IP / CIDR)
-                ├─► YARA payload scan (on suspicion)
-                └─► anomaly / web-scan detection
-                      └─► JSONL events ─► nftables block + audit trail
+              NIC
+               │
+        AF_PACKET capture  ──►  fanout workers (PACKET_FANOUT_HASH)
+               │
+        TCP reassembly  ──►  HTTP/1 · TLS handshake · HTTP/2 (h2c)
+               │                    │
+               │                    ├─► web engine      CRS-subset .conf packs + transforms
+               │                    ├─► Sigma           YAML rules + correlation windows
+               │                    ├─► IOC             IP/CIDR/domain feeds + Suricata ip rules
+               │                    ├─► YARA            payload signatures (request + response)
+               │                    └─► anomaly         scanner/fuzzer, DNS tunnel, flow EWMA
+               │
+               ▼
+        bounded event channel ──► event router
+                                   ├─► correlator (multi-engine incident scoring)
+                                   ├─► thresholds (Suricata-style per-signature limits)
+                                   ├─► dedupe + fast.log + eve-style JSONL + syslog
+                                   └─► response ──► nftables block (safety rails + audit)
 ```
 
-Attacker-controlled state — flows, stream buffers, bodies, rule matches, blocks — is
-bounded everywhere with an explicit overflow policy, so malicious traffic can't exhaust
-the sensor. Every drop, refusal, and block is counted or audited.
+## What it detects
 
-## Detect
+| Layer | Coverage |
+|---|---|
+| **Web engine** | SQLi, XSS, traversal/LFI/RFI, command injection, Shellshock, Log4Shell/JNDI, SSTI, OGNL/Spring, deserialization, XXE, SSRF, CRLF injection, JWT `alg=none`, webshell uploads, scanner UAs, CVE endpoint probes, outbound leaks (SQL errors, private keys, AWS keys, passwd files). CRS-subset `.conf` loader: chains, TX vars, transforms (`urlDecode`, `jsDecode`, `cssDecode`, `base64Decode`, `normalizePath`, …), PCRE fallback, paranoia levels, `SecRuleUpdateTargetById`, shadow packs. |
+| **Content pipeline** | Bounded gzip/deflate/brotli decompression (ratio + size caps), chunked transfer decoding, JSON/XML/multipart/form/cookie field extraction, HTTP response parsing + request↔response pairing, outbound CRS phases. |
+| **Protocols** | TLS ClientHello/ServerHello metadata (SNI, ALPN, JA3/JA3S), DNS query/response parsing, cleartext HTTP/2 (HPACK) decoded into regular HTTP requests. |
+| **Sigma** | YAML rules with selections, modifiers (`contains`, `startswith`, `endswith`, `re`, `all`), boolean conditions and quantifiers; **correlation rules** (`event_count` / `value_count`, group-by, sliding timespan); MITRE tags; per-rule rate limits; live reload. |
+| **Threat intel** | IP, CIDR, domain suffix and wildcard indicators with MITRE technique tags; **Suricata `drop ip … msg:"…"` rule feeds**; large EDL support (150k+ entries, multi-feed config); matched on flow IPs, TLS SNI and DNS names. |
+| **Payloads** | YARA via `yara-x` (webshell, Log4Shell, SQLi, XXE, reverse shell, deserialization, executable uploads); escalation-only / flow-end / all-HTTP modes; request and response bodies. |
+| **Behavior** | Per-source scanner/fuzzer detection (rate, distinct URIs, entropy, 404/403 ratio), DNS tunneling heuristic, sampled flow-size anomalies with warm-up. |
 
-- **Web attacks** — CRS-style rules loaded from `.conf` files (SQLi, XSS, traversal,
-  command injection, Log4Shell/JNDI, SSTI, LDAP/XPath), plus a built-in starter pack and
-  a shadow pack for tuning before promotion.
-- **Protocol abuse** — malformed request lines, duplicate `Content-Length`,
-  `Transfer-Encoding` conflicts, obs-fold, missing Host, method allowlist, size limits.
-- **Sigma rules** — YAML rules (webserver/proxy logsource) evaluated against HTTP
-  requests: selections with `and`/`or`/`not`, `1 of`/`all of` quantifiers, field
-  modifiers (`contains`, `startswith`, `endswith`, `re`, `all`), MITRE tags, and a
-  per-rule match rate limit.
-- **Protocol depth** — TLS ClientHello/ServerHello metadata (SNI, ALPN, JA3/JA3S), DNS
-  query/response parsing with a tunneling heuristic, and cleartext HTTP/2 (h2c) requests
-  decoded (HPACK) and fed through the same web engine.
-- **Threat intel** — IP, CIDR, and domain (suffix) indicators with optional MITRE
-  technique tags; matched on flow IPs, SNI, and DNS names.
-- **Payloads** — YARA rules (`yara-x`), escalation-only by default.
-- **Behavior** — per-source scanner/fuzzer detection and sampled flow-size anomalies with
-  warm-up.
+## Correlation & incident scoring
+
+Lines that fire independently are not the whole story:
+
+- **Incident scoring** — when two or more engines (CRS, Sigma, IOC, YARA, anomaly, protocol)
+  hit the same source within 60 seconds, Phylax emits one `incident.multi_signal` event with
+  the engines and score.
+- **Sigma correlation windows** — e.g. *5 scanner requests from one source per minute* or
+  *3 SQLi attempts per minute*, bounded by `sigma.max_state_entries`.
+- **Suricata-style thresholds** — per-signature `limit` / `seconds` tracking `by_src`,
+  `by_dst`, or `global`, overriding the default dedupe window.
+- Every event carries `flow_id` and **Community ID** so alerts join across HTTP, TLS, DNS and flow records.
+
+## Output
+
+```json
+{"ts":1797966469725,"event_id":11,"severity":"high","category":"incident",
+ "source_engine":"correlator","src":"192.168.168.1","dst":"192.168.168.132",
+ "flow_id":1818248937269274664,"community_id":"1:I9cnkZvHfBE05lwpU3HEa12TLUc=",
+ "signature_id":"incident.multi_signal","signature_name":"Correlated incident: engines crs-lite+sigma (score 97)",
+ "event_type":"alert","alert":{"action":"alert","gid":1,"signature_id":"incident.multi_signal",
+ "signature":"…","category":"Misc Activity","severity":1,"mitre_technique":null}}
+```
+
+- **stdout** — JSONL flow records (`"type":"flow"`), TLS/DNS telemetry, and detection events.
+- **fast.log** — Suricata format: `[**] [1:942100:1] SQL injection … [Classification: …] [Priority: 1] {TCP} src -> dst`.
+- **event log** — rotating, gzipped JSONL file (`output.event_log`, `rotate_mb`, `keep`).
+- **syslog** — RFC 5424 alerts over UDP (`output.syslog`).
 
 ## Run
 
 Capture needs root or `CAP_NET_RAW`; nftables blocking needs `CAP_NET_ADMIN`.
 
 ```bash
-sudo phylax --config phylax.toml eth0 /path/to/ioc.txt
+sudo phylax --config phylax.toml eth0
 ```
 
 | Command | What it does |
 |---|---|
 | `phylax [--config FILE] [--learn] [IFACE] [IOC_FILE]` | Run the sensor |
 | `phylax --detect-profile` | Pick a host profile from CPU count |
-| `phylax doctor` | Check interface, nft, config, IOC and YARA paths |
-| `kill -HUP <pid>` | Reload the rule pack |
+| `phylax doctor` | Check interface, nft, config, rule packs and IOC feeds |
+| `kill -HUP <pid>` | Hot-reload CRS rules, Sigma rules, YARA rules and IOC feeds |
 
-Output is one JSON object per line on stdout: flow records (`"type":"flow"`), TLS/DNS
-telemetry (`"type":"tls"`, `"type":"dns"`), and detection events
-(`web_attack`, `sigma`, `protocol_abuse`, `ioc`, `payload`, `anomaly`, `response`, `web_shadow`).
+`--learn` disables blocking and prints per-rule match counts so rules can be tuned on real
+traffic before enforcement.
 
-`--learn` runs without blocking and prints per-rule match counts so you can tune rules on
-real traffic first.
+## Rules & intelligence
+
+```
+rules/
+  crs/phylax-web.conf      # web attack + outbound rules (CRS-subset syntax)
+  sigma/*.yml              # Sigma rules + correlation rules
+  yara/web.yar             # YARA payload signatures
+  ioc.txt                  # starter indicators (IP / CIDR / domain + technique)
+  phylax.rules             # Suricata ip rule feed
+  phylax-ips.txt           # plain IP list
+```
+
+Point `[web.crs] rule_pack`, `[sigma] rules_dir`, `[yara] rules_dir` and `[ioc] path` /
+`paths` at your packs. Missing `rule_pack` falls back to the built-in starter rules. Invalid
+rules are logged and skipped, never fatal; `phylax doctor` reports what loaded.
 
 ## Respond
 
-Qualifying `web_attack` / `ioc` events can block the source IP in nftables (`inet phylax`
-block sets) for a low or high TTL. The rails are enforced in code: reserved and protected
-IPs are never blocked, active blocks are capped, and every block, refusal, expiry, and
-unblock is an audit event. Set `response.dry_run = true` to see the commands without
-executing them.
+Qualifying `web_attack` / `ioc` / `sigma` events can block the source IP in nftables
+(`inet phylax` block sets) for a low or high TTL. Safety rails are enforced in code:
+
+- reserved, loopback, multicast, link-local and configured protected CIDRs are never blocked;
+- active blocks are capped and every refusal is an audit event;
+- every block, expiry and unblock is logged as an event with reason;
+- `response.dry_run = true` prints the nftables commands instead of running them.
 
 ## Operate
 
-- Config: TOML, unknown keys rejected. Start from `phylax.toml.example`.
-- Admin on `127.0.0.1:9090`: `/health`, `/ready`, `/metrics` (Prometheus).
-- systemd unit in `packaging/phylax.service`.
-- Tests: `cargo test` (add `--no-default-features` to skip `yara-x`).
+- **Config**: TOML, unknown keys rejected. Start from [`phylax.toml.example`](phylax.toml.example).
+- **Admin** on `127.0.0.1:9090`: `/health` (with version), `/ready`, `/metrics` (Prometheus).
+- **systemd**: hardened unit in [`packaging/phylax.service`](packaging/phylax.service).
+- **Tests**: `cargo test` (add `--no-default-features` to skip `yara-x`).
 
-Full architecture, threat model, configuration surface, and roadmap: [`design.md`](design.md).
+See [`design.md`](design.md) for the full architecture, threat model, resource bounds and roadmap.
 
 ## Not yet
 
-XDP/Aya kernel plane, HTTP/2, inline reverse proxy, forensic pcap, rule-pack signing.
+Aya XDP kernel plane, HTTP/2 over TLS, inline reverse-proxy mode, forensic pcap ring,
+rule-pack signing, STIX/MISP feed sync.
 
 ## License
 
