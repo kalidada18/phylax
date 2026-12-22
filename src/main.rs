@@ -2,15 +2,18 @@ mod admin;
 mod anomaly;
 mod capture;
 mod config;
+mod dns;
 mod engine;
 mod event;
 mod http;
+mod http2;
 mod ioc;
 mod packet;
 mod response;
 mod rules;
 mod sigma;
 mod stream;
+mod tls;
 mod yara;
 
 #[cfg(test)]
@@ -31,14 +34,16 @@ use admin::Counters;
 use anomaly::{AnomalyEngine, AnomalyHit};
 use capture::open_capture;
 use config::Config;
+use dns::{parse_dns, qtype_name, DnsEvent};
 use engine::WebEngine;
 use event::{now_ms, Event, EventSink, Severity};
 use http::{validate_request, HttpLimits, HttpRequest, ValidationIssue};
 use ioc::IocSet;
 use packet::{parse_frame, FlowKey, PacketInfo};
 use response::{BlockBackend, NftBackend, ResponseOrchestrator};
-use sigma::SigmaEngine;
+use sigma::{SigmaEngine, SigmaMatch};
 use stream::{ConnectionTracker, MessageResult, TrackedMessage};
+use tls::TlsHandshake;
 use yara::YaraEngine;
 
 const FANOUT_GROUP: u16 = 0x5048;
@@ -309,25 +314,175 @@ fn handle_messages(shared: &Shared, msgs: Vec<TrackedMessage>) {
 
                 if let Some(s) = shared.sigma.lock().unwrap().as_mut() {
                     let matches = s.inspect(&req, &key);
-                    for m in matches {
-                        shared.counters.inc_sigma_hits();
-                        let mut ev = base_event(&key);
-                        ev.severity = m.severity;
-                        ev.category = "sigma".to_string();
-                        ev.source_engine = "sigma".to_string();
-                        ev.http_method = Some(req.method.clone());
-                        ev.http_uri = Some(req.uri.clone());
-                        ev.signature_id = m.rule_id;
-                        ev.signature_name = m.title;
-                        ev.mitre_technique = m.mitre_technique;
-                        emit(shared, ev);
-                        maybe_block(shared, &key, m.severity, "sigma");
-                    }
+                    emit_sigma_matches(shared, &key, Some(&req), matches);
                 }
 
                 maybe_scan_yara(shared, &key, &req, escalated);
             }
+            MessageResult::Tls(hs) => handle_tls(shared, &key, hs),
         }
+    }
+}
+
+fn emit_sigma_matches(
+    shared: &Shared,
+    key: &FlowKey,
+    req: Option<&HttpRequest>,
+    matches: Vec<SigmaMatch>,
+) {
+    for m in matches {
+        shared.counters.inc_sigma_hits();
+        let mut ev = base_event(key);
+        ev.severity = m.severity;
+        ev.category = "sigma".to_string();
+        ev.source_engine = "sigma".to_string();
+        if let Some(r) = req {
+            ev.http_method = Some(r.method.clone());
+            ev.http_uri = Some(r.uri.clone());
+        }
+        ev.signature_id = m.rule_id;
+        ev.signature_name = m.title;
+        ev.mitre_technique = m.mitre_technique;
+        emit(shared, ev);
+        maybe_block(shared, key, m.severity, "sigma");
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_opt_str(s: &Option<String>) -> String {
+    match s {
+        Some(v) => format!("\"{}\"", json_escape(v)),
+        None => "null".to_string(),
+    }
+}
+
+fn emit_domain_ioc(shared: &Shared, key: &FlowKey, name: &str, detail: &str) {
+    if let Some(entry) = shared.ioc.lookup_domain(name) {
+        shared.counters.inc_ioc_hits();
+        let mut ev = base_event(key);
+        ev.severity = Severity::High;
+        ev.category = "ioc".to_string();
+        ev.source_engine = "ioc".to_string();
+        ev.signature_id = "ioc.domain".to_string();
+        ev.signature_name = format!("IOC domain match ({}): {}", detail, name);
+        ev.mitre_technique = entry.technique.clone();
+        emit(shared, ev);
+        maybe_block(shared, key, Severity::High, "ioc");
+    }
+}
+
+fn handle_dns(shared: &Shared, key: &FlowKey, ev: &DnsEvent) {
+    let qt = qtype_name(ev.qtype);
+    println!(
+        "{{\"ts\":{},\"type\":\"dns\",\"src\":\"{}\",\"dst\":\"{}\",\"sport\":{},\"dport\":{},\"txid\":{},\"qname\":\"{}\",\"qtype\":\"{}\",\"rcode\":{},\"is_response\":{}}}",
+        now_ms(),
+        key.src,
+        key.dst,
+        key.sport,
+        key.dport,
+        ev.txid,
+        json_escape(&ev.qname),
+        json_escape(&qt),
+        ev.rcode,
+        ev.is_response
+    );
+
+    emit_domain_ioc(shared, key, &ev.qname, "dns");
+
+    if let Some(s) = shared.sigma.lock().unwrap().as_mut() {
+        let mut fields = HashMap::new();
+        for k in ["query", "qname", "query_name", "dns.question.name"] {
+            fields.insert(k.to_string(), ev.qname.clone());
+        }
+        for k in ["query_type", "qtype", "dns.question.type"] {
+            fields.insert(k.to_string(), qt.clone());
+        }
+        fields.insert("rcode".to_string(), ev.rcode.to_string());
+        fields.insert("qr".to_string(), if ev.is_response { "1" } else { "0" }.to_string());
+        fields.insert("src_ip".to_string(), key.src.to_string());
+        fields.insert("dst_ip".to_string(), key.dst.to_string());
+        fields.insert("c-port".to_string(), key.sport.to_string());
+        fields.insert("s-port".to_string(), key.dport.to_string());
+        fields.insert("protocol".to_string(), "udp".to_string());
+        fields.insert("network.transport".to_string(), "udp".to_string());
+        let matches = s.inspect_fields(&fields);
+        emit_sigma_matches(shared, key, None, matches);
+    }
+
+    let hit = {
+        let mut a = shared.anomaly.lock().unwrap();
+        a.on_dns(key.src, ev)
+    };
+    if let Some(hit) = hit {
+        emit_anomaly(shared, key, None, hit);
+    }
+}
+
+fn handle_tls(shared: &Shared, key: &FlowKey, hs: TlsHandshake) {
+    let info = match hs {
+        TlsHandshake::ClientHello(i) => i,
+        TlsHandshake::ServerHello(i) => i,
+    };
+    println!(
+        "{{\"ts\":{},\"type\":\"tls\",\"src\":\"{}\",\"dst\":\"{}\",\"sport\":{},\"dport\":{},\"version\":\"{}\",\"sni\":{},\"alpn\":\"{}\",\"ja3\":{},\"ja3s\":{}}}",
+        now_ms(),
+        key.src,
+        key.dst,
+        key.sport,
+        key.dport,
+        json_escape(&info.version),
+        json_opt_str(&info.sni),
+        json_escape(&info.alpn.join(",")),
+        json_opt_str(&info.ja3),
+        json_opt_str(&info.ja3s)
+    );
+
+    if let Some(sni) = &info.sni {
+        emit_domain_ioc(shared, key, sni, "sni");
+    }
+
+    if let Some(s) = shared.sigma.lock().unwrap().as_mut() {
+        let mut fields = HashMap::new();
+        if let Some(sni) = &info.sni {
+            for k in ["sni", "server_name", "cs-host"] {
+                fields.insert(k.to_string(), sni.clone());
+            }
+        }
+        if let Some(j) = &info.ja3 {
+            fields.insert("ja3".to_string(), j.clone());
+        }
+        if let Some(j) = &info.ja3s {
+            fields.insert("ja3s".to_string(), j.clone());
+        }
+        if !info.alpn.is_empty() {
+            fields.insert("alpn".to_string(), info.alpn.join(","));
+        }
+        for k in ["tls_version", "version"] {
+            fields.insert(k.to_string(), info.version.clone());
+        }
+        fields.insert("src_ip".to_string(), key.src.to_string());
+        fields.insert("dst_ip".to_string(), key.dst.to_string());
+        fields.insert("c-port".to_string(), key.sport.to_string());
+        fields.insert("s-port".to_string(), key.dport.to_string());
+        fields.insert("protocol".to_string(), "tcp".to_string());
+        fields.insert("network.transport".to_string(), "tcp".to_string());
+        let matches = s.inspect_fields(&fields);
+        emit_sigma_matches(shared, key, None, matches);
     }
 }
 
@@ -403,6 +558,14 @@ fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
                 if is_new {
                     shared.counters.inc_flows(1);
                     check_ioc(&shared, &pkt.key);
+                }
+                if pkt.key.proto == 17
+                    && !pkt.payload.is_empty()
+                    && (pkt.key.sport == 53 || pkt.key.dport == 53)
+                {
+                    if let Some(ev) = parse_dns(pkt.payload) {
+                        handle_dns(&shared, &pkt.key, &ev);
+                    }
                 }
                 if let Some(seq) = pkt.tcp_seq {
                     if let Some(status) = sniff_status(pkt.payload) {

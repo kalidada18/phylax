@@ -13,11 +13,13 @@ pub struct IocSet {
     v4_cidrs: Vec<(u32, u32, IocEntry)>, // (net, mask, entry)
     v6_exact: HashMap<u128, IocEntry>,
     v6_cidrs: Vec<(u128, u128, IocEntry)>, // (net, mask, entry)
+    domains: Vec<(String, IocEntry)>,      // lowercase, no trailing dot, no "*." prefix
 }
 
 impl IocSet {
-    /// Load IP indicators from a text file. Format per line:
-    ///   `1.2.3.4`  or `1.2.3.0/24` or `2001:db8::/32`, optionally `,T1071` technique suffix.
+    /// Load indicators from a text file. Format per line:
+    ///   `1.2.3.4`  or `1.2.3.0/24` or `2001:db8::/32` or `evil.com` / `*.evil.com`,
+    ///   optionally `,T1071` technique suffix.
     /// '#' starts a comment; blank lines ignored; malformed lines skipped silently.
     pub fn load(path: &Path) -> std::io::Result<Self> {
         let mut set = Self::empty();
@@ -55,8 +57,32 @@ impl IocSet {
         }
     }
 
+    /// Domain match: exact name or any subdomain (query ends with ".<domain>").
+    /// Plain and `*.`-prefixed feed entries are stored identically, so both match
+    /// subdomains and the exact name.
+    pub fn lookup_domain(&self, name: &str) -> Option<&IocEntry> {
+        let q = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        // ponytail: linear domain scan; sort/trie if the domain feed grows.
+        self.domains
+            .iter()
+            .find(|(dom, _)| {
+                q == *dom
+                    || (q.len() > dom.len()
+                        && q.ends_with(dom.as_str())
+                        && q.as_bytes()[q.len() - dom.len() - 1] == b'.')
+            })
+            .map(|(_, e)| e)
+    }
+
     pub fn len(&self) -> usize {
-        self.v4_exact.len() + self.v4_cidrs.len() + self.v6_exact.len() + self.v6_cidrs.len()
+        self.v4_exact.len()
+            + self.v4_cidrs.len()
+            + self.v6_exact.len()
+            + self.v6_cidrs.len()
+            + self.domains.len()
     }
 }
 
@@ -68,6 +94,7 @@ impl IocSet {
             v4_cidrs: Vec::new(),
             v6_exact: HashMap::new(),
             v6_cidrs: Vec::new(),
+            domains: Vec::new(),
         }
     }
 
@@ -122,6 +149,9 @@ impl IocSet {
         }
 
         let Ok(ip) = indicator.parse::<IpAddr>() else {
+            if let Some(domain) = parse_domain(indicator) {
+                self.domains.push((domain, entry));
+            }
             return;
         };
         match ip {
@@ -133,6 +163,31 @@ impl IocSet {
             }
         }
     }
+}
+
+/// Hostname-ish indicator: optional `*.` wildcard, lowercase, no trailing dot.
+/// Returns None if not a plausible domain (no dot, bad label, whitespace, etc.).
+fn parse_domain(indicator: &str) -> Option<String> {
+    if indicator.contains(char::is_whitespace) {
+        return None;
+    }
+    let s = indicator.strip_prefix("*.").unwrap_or(indicator);
+    let s = s.trim_end_matches('.');
+    if s.is_empty() || s.len() > 253 || !s.contains('.') {
+        return None;
+    }
+    for label in s.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+    }
+    Some(s.to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -183,5 +238,31 @@ mod tests {
         any6.insert_line("::/0,T0000");
         assert!(any6.lookup("2001:db8::1".parse().unwrap()).is_some());
         assert!(any6.lookup("1.2.3.4".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn domain_indicators() {
+        let mut s = IocSet::empty();
+        s.insert_line("evil.com,T1071");
+        s.insert_line("*.Phish.Example");
+        s.insert_line("not-an-ip");
+        s.insert_line("10.0.0.0/33");
+        s.insert_line("2001:db8::/129");
+        assert_eq!(s.len(), 2);
+
+        let hit = s.lookup_domain("evil.com").unwrap();
+        assert_eq!(hit.technique.as_deref(), Some("T1071"));
+        assert_eq!(
+            s.lookup_domain("a.b.evil.com").unwrap().technique.as_deref(),
+            Some("T1071")
+        );
+        assert!(s.lookup_domain("notevil.com").is_none());
+        assert!(s.lookup_domain("evil.com.").is_some());
+        assert!(s.lookup_domain("EVIL.COM").is_some());
+        assert!(s.lookup_domain("A.Evil.Com.").is_some());
+
+        assert!(s.lookup_domain("sub.phish.example").is_some());
+        assert!(s.lookup_domain("phish.example").is_some());
+        assert!(s.lookup_domain("notphish.example").is_none());
     }
 }

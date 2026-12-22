@@ -44,7 +44,11 @@ the sensor. Every drop, refusal, and block is counted or audited.
   requests: selections with `and`/`or`/`not`, `1 of`/`all of` quantifiers, field
   modifiers (`contains`, `startswith`, `endswith`, `re`, `all`), MITRE tags, and a
   per-rule match rate limit.
-- **Threat intel** — IP and CIDR indicators with optional MITRE technique tags.
+- **Protocol depth** — TLS ClientHello/ServerHello metadata (SNI, ALPN, JA3/JA3S), DNS
+  query/response parsing with a tunneling heuristic, and cleartext HTTP/2 (h2c) requests
+  decoded (HPACK) and fed through the same web engine.
+- **Threat intel** — IP, CIDR, and domain (suffix) indicators with optional MITRE
+  technique tags; matched on flow IPs, SNI, and DNS names.
 - **Payloads** — YARA rules (`yara-x`), escalation-only by default.
 - **Behavior** — per-source scanner/fuzzer detection and sampled flow-size anomalies with
   warm-up.
@@ -64,7 +68,8 @@ sudo phylax --config phylax.toml eth0 /path/to/ioc.txt
 | `phylax doctor` | Check interface, nft, config, IOC and YARA paths |
 | `kill -HUP <pid>` | Reload the rule pack |
 
-Output is one JSON object per line on stdout: flow records (`"type":"flow"`) and events
+Output is one JSON object per line on stdout: flow records (`"type":"flow"`), TLS/DNS
+telemetry (`"type":"tls"`, `"type":"dns"`), and detection events
 (`web_attack`, `sigma`, `protocol_abuse`, `ioc`, `payload`, `anomaly`, `response`, `web_shadow`).
 
 `--learn` runs without blocking and prints per-rule match counts so you can tune rules on

@@ -13,4 +13,5 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 serde_yaml = "0.9"
+md-5 = "0.10"
 yara-x = { version = "1.25", optional = true }

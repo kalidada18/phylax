@@ -3,10 +3,12 @@ use std::time::{Duration, Instant};
 
 use crate::http::{self, HttpLimits, HttpRequest, ParseOutcome, ValidationIssue};
 use crate::packet::FlowKey;
+use crate::tls::{self, TlsHandshake};
 
 pub enum MessageResult {
     Request(HttpRequest),
     Invalid(ValidationIssue),
+    Tls(TlsHandshake),
 }
 
 pub struct TrackedMessage {
@@ -14,10 +16,26 @@ pub struct TrackedMessage {
     pub result: MessageResult,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proto {
+    Undecided,
+    Http,
+    Tls,
+    H2,
+}
+
 struct Conn {
     next_seq: Option<u32>,
     buf: Vec<u8>,
     last: Instant,
+    proto: Proto,
+    h2: Option<Box<crate::http2::H2Parser>>,
+}
+
+impl Conn {
+    fn new(next_seq: Option<u32>, now: Instant) -> Self {
+        Conn { next_seq, buf: Vec::new(), last: now, proto: Proto::Undecided, h2: None }
+    }
 }
 
 pub struct ConnectionTracker {
@@ -32,7 +50,8 @@ impl ConnectionTracker {
         ConnectionTracker { limits, max_stream_bytes, idle, conns: HashMap::new() }
     }
 
-    /// Feed one TCP packet's payload for a directional flow key. Returns completed HTTP requests or protocol violations.
+    /// Feed one TCP packet's payload for a directional flow key. Returns completed HTTP requests,
+    /// protocol violations, or TLS handshake events.
     pub fn feed(&mut self, key: &FlowKey, seq: u32, flags: u8, payload: &[u8]) -> Vec<TrackedMessage> {
         if key.proto != 6 {
             return Vec::new();
@@ -56,7 +75,7 @@ impl ConnectionTracker {
                     None => {
                         self.conns.insert(
                             *key,
-                            Conn { next_seq: Some(seq.wrapping_add(1)), buf: Vec::new(), last: now },
+                            Conn::new(Some(seq.wrapping_add(1)), now),
                         );
                     }
                 }
@@ -64,12 +83,9 @@ impl ConnectionTracker {
             return Vec::new();
         }
 
+        let mut out = Vec::new();
         let drop_state = {
-            let conn = self.conns.entry(*key).or_insert_with(|| Conn {
-                next_seq: None,
-                buf: Vec::new(),
-                last: now,
-            });
+            let conn = self.conns.entry(*key).or_insert_with(|| Conn::new(None, now));
             if conn.next_seq.is_none() {
                 conn.next_seq = Some(seq);
             }
@@ -83,50 +99,128 @@ impl ConnectionTracker {
             let skip = if diff < 0 { diff.unsigned_abs() as usize } else { 0 };
             let skip = skip.min(payload.len());
             let data = &payload[skip..];
-            conn.buf.extend_from_slice(data);
             conn.next_seq = Some(next.wrapping_add(data.len() as u32));
             conn.last = now;
 
-            if conn.buf.len() > self.max_stream_bytes {
-                true
-            } else if let Some(nl) = conn.buf.iter().position(|&b| b == b'\n') {
-                !looks_like_http(&conn.buf[..nl])
+            if conn.proto == Proto::H2 {
+                match conn.h2.as_mut() {
+                    Some(parser) => match parser.feed(data) {
+                        Ok(reqs) => {
+                            for req in reqs {
+                                out.push(TrackedMessage {
+                                    key: *key,
+                                    result: MessageResult::Request(req),
+                                });
+                            }
+                            false
+                        }
+                        Err(_) => true,
+                    },
+                    None => true,
+                }
             } else {
-                conn.buf.len() > self.limits.max_uri_bytes + 64
+                conn.buf.extend_from_slice(data);
+                conn.buf.len() > self.max_stream_bytes
             }
         };
 
         if drop_state {
             self.conns.remove(key);
-            return Vec::new();
+            return out;
         }
 
-        let mut out = Vec::new();
-        let mut close = false;
+        let mut remove = false;
         loop {
             let conn = match self.conns.get_mut(key) {
                 Some(c) => c,
                 None => break,
             };
-            match http::parse_request(&conn.buf, &self.limits) {
-                ParseOutcome::Complete { req, consumed } => {
-                    let n = consumed.min(conn.buf.len());
-                    if n == 0 {
+            if conn.proto == Proto::Undecided {
+                if !conn.buf.is_empty() && tls::looks_like_tls(&conn.buf) {
+                    conn.proto = Proto::Tls;
+                } else if conn.buf.len() >= crate::http2::PREFACE.len()
+                    && conn.buf.starts_with(crate::http2::PREFACE)
+                {
+                    conn.proto = Proto::H2;
+                } else if crate::http2::looks_like_h2c(&conn.buf) {
+                    // Partial h2c preface: wait for more bytes.
+                    break;
+                } else if let Some(nl) = conn.buf.iter().position(|&b| b == b'\n') {
+                    if looks_like_http(&conn.buf[..nl]) {
+                        conn.proto = Proto::Http;
+                    } else {
+                        remove = true;
                         break;
                     }
-                    conn.buf.drain(..n);
-                    conn.last = Instant::now();
-                    out.push(TrackedMessage { key: *key, result: MessageResult::Request(req) });
-                }
-                ParseOutcome::Close { issue } => {
-                    out.push(TrackedMessage { key: *key, result: MessageResult::Invalid(issue) });
-                    close = true;
+                } else if conn.buf.len() > self.limits.max_uri_bytes + 64 {
+                    remove = true;
+                    break;
+                } else {
                     break;
                 }
-                ParseOutcome::NeedMore => break,
+            }
+            match conn.proto {
+                Proto::Http => match http::parse_request(&conn.buf, &self.limits) {
+                    ParseOutcome::Complete { req, consumed } => {
+                        let n = consumed.min(conn.buf.len());
+                        if n == 0 {
+                            break;
+                        }
+                        conn.buf.drain(..n);
+                        conn.last = Instant::now();
+                        out.push(TrackedMessage { key: *key, result: MessageResult::Request(req) });
+                    }
+                    ParseOutcome::Close { issue } => {
+                        out.push(TrackedMessage {
+                            key: *key,
+                            result: MessageResult::Invalid(issue),
+                        });
+                        remove = true;
+                        break;
+                    }
+                    ParseOutcome::NeedMore => break,
+                },
+                Proto::Tls => match tls::parse_handshake(&conn.buf) {
+                    Ok(Some(hs)) => {
+                        out.push(TrackedMessage { key: *key, result: MessageResult::Tls(hs) });
+                        remove = true;
+                        break;
+                    }
+                    Ok(None) => {
+                        if conn.buf.len() > 16 * 1024 {
+                            remove = true;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        remove = true;
+                        break;
+                    }
+                },
+                Proto::H2 => {
+                    if conn.h2.is_none() {
+                        let mut parser = Box::new(crate::http2::H2Parser::new(self.limits.max_body_bytes));
+                        let buf = std::mem::take(&mut conn.buf);
+                        match parser.feed(&buf) {
+                            Ok(reqs) => {
+                                conn.h2 = Some(parser);
+                                conn.last = Instant::now();
+                                for req in reqs {
+                                    out.push(TrackedMessage {
+                                        key: *key,
+                                        result: MessageResult::Request(req),
+                                    });
+                                }
+                            }
+                            Err(_) => remove = true,
+                        }
+                    }
+                    break;
+                }
+                Proto::Undecided => break,
             }
         }
-        if close {
+        if remove {
             self.conns.remove(key);
         }
         out
@@ -185,6 +279,7 @@ mod tests {
         match &out[0].result {
             MessageResult::Request(r) => assert_eq!(r.method, "GET"),
             MessageResult::Invalid(_) => panic!("expected request"),
+            MessageResult::Tls(_) => panic!("expected request"),
         }
     }
 
@@ -208,6 +303,100 @@ mod tests {
         match &out[0].result {
             MessageResult::Request(r) => assert_eq!(r.uri, "/ab"),
             MessageResult::Invalid(_) => panic!("expected request"),
+            MessageResult::Tls(_) => panic!("expected request"),
         }
+    }
+
+    fn client_hello() -> Vec<u8> {
+        let host = b"example.com";
+        let mut sni = Vec::new();
+        sni.extend_from_slice(&0u16.to_be_bytes()); // server_name extension type
+        sni.extend_from_slice(&((host.len() + 5) as u16).to_be_bytes()); // extension data len
+        sni.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes()); // server_name_list len
+        sni.push(0); // host_name
+        sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni.extend_from_slice(host);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0); // session id len
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+        body.extend_from_slice(&[0x01, 0x00]); // compression methods
+        body.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        body.extend_from_slice(&sni);
+
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        hs.extend_from_slice(&[
+            ((body.len() >> 16) & 0xff) as u8,
+            ((body.len() >> 8) & 0xff) as u8,
+            (body.len() & 0xff) as u8,
+        ]);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    #[test]
+    fn tls_client_hello_split_across_segments() {
+        let key = tcp_key();
+        let mut t = tracker();
+        assert!(t.feed(&key, 1000, 0x02, &[]).is_empty());
+
+        let hello = client_hello();
+        let (a, b) = hello.split_at(hello.len() / 2);
+        assert!(t.feed(&key, 1001, 0x10, a).is_empty());
+        let out = t.feed(&key, 1001 + a.len() as u32, 0x18, b);
+        assert_eq!(out.len(), 1);
+        match &out[0].result {
+            MessageResult::Tls(TlsHandshake::ClientHello(info)) => {
+                assert_eq!(info.sni, Some("example.com".to_string()));
+            }
+            _ => panic!("expected TLS ClientHello"),
+        }
+    }
+
+    fn h2c_payload() -> Vec<u8> {
+        let mut p = crate::http2::PREFACE.to_vec();
+        // SETTINGS frame, empty
+        p.extend_from_slice(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]);
+        // HEADERS frame on stream 1, END_HEADERS | END_STREAM
+        p.extend_from_slice(&[0, 0, 6, 0x01, 0x05, 0, 0, 0, 1]);
+        p.extend_from_slice(&[0x82, 0x84, 0x86, 0x01, 0x01, b'x']);
+        p
+    }
+
+    fn assert_h2_request(out: &[TrackedMessage]) {
+        assert_eq!(out.len(), 1);
+        match &out[0].result {
+            MessageResult::Request(r) => {
+                assert_eq!(r.method, "GET");
+                assert_eq!(r.uri, "/");
+                assert_eq!(r.version, "HTTP/2.0");
+                assert!(r.headers.contains(&("Host".to_string(), "x".to_string())));
+            }
+            _ => panic!("expected HTTP/2 request"),
+        }
+    }
+
+    #[test]
+    fn h2c_preface_and_headers_emit_request() {
+        let key = tcp_key();
+        let payload = h2c_payload();
+
+        let mut t = tracker();
+        let out = t.feed(&key, 1000, 0x18, &payload);
+        assert_h2_request(&out);
+
+        let mut t = tracker();
+        let (a, b) = payload.split_at(10);
+        assert!(t.feed(&key, 1000, 0x10, a).is_empty());
+        let out = t.feed(&key, 1000 + a.len() as u32, 0x18, b);
+        assert_h2_request(&out);
     }
 }

@@ -104,6 +104,7 @@ fn parse_one(raw: &[u8]) -> (FlowKey, HttpRequest) {
     match msg.result {
         MessageResult::Request(req) => (msg.key, req),
         MessageResult::Invalid(issue) => panic!("expected request, got issue {}", issue.id),
+        MessageResult::Tls(_) => panic!("expected request, got TLS"),
     }
 }
 
@@ -133,6 +134,7 @@ fn http_sqli_frame_flags_web_attack() {
     let req = match &out[0].result {
         MessageResult::Request(r) => r.clone(),
         MessageResult::Invalid(issue) => panic!("expected request, got issue {}", issue.id),
+        MessageResult::Tls(_) => panic!("expected request, got TLS"),
     };
 
     let verdict = WebEngine::new().inspect(&req);
@@ -166,6 +168,7 @@ fn protocol_abuse_duplicate_content_length() {
     match &out[0].result {
         MessageResult::Invalid(issue) => assert_eq!(issue.id, 920150),
         MessageResult::Request(_) => panic!("expected Invalid(920150), got Request"),
+        MessageResult::Tls(_) => panic!("expected Invalid(920150), got TLS"),
     }
 }
 
@@ -223,6 +226,7 @@ fn pipelined_requests_both_parsed() {
         match &msg.result {
             MessageResult::Request(r) => attacks.push(engine.inspect(r).attack),
             MessageResult::Invalid(issue) => panic!("unexpected issue {}", issue.id),
+            MessageResult::Tls(_) => panic!("unexpected TLS message"),
         }
     }
     assert_eq!(attacks, vec![true, false]);
@@ -278,6 +282,7 @@ fn vlan_and_ipv6_frames_parse() {
     match &out[0].result {
         MessageResult::Request(r) => assert!(WebEngine::new().inspect(r).attack),
         MessageResult::Invalid(issue) => panic!("expected request, got issue {}", issue.id),
+        MessageResult::Tls(_) => panic!("expected request, got TLS"),
     }
 
     // IPv6/UDP frame.

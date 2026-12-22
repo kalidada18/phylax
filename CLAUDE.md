@@ -45,7 +45,10 @@ thin vertical slices.
 | `src/config.rs` | TOML config schema (`deny_unknown_fields`), defaults, validation, profile detection |
 | `src/capture.rs` | AF_PACKET raw socket, optional `PACKET_FANOUT_HASH` worker fanout |
 | `src/packet.rs` | Ethernet/VLAN/IPv4/IPv6/TCP/UDP parsing → `FlowKey`, TCP seq/flags/payload |
-| `src/stream.rs` | Per-flow TCP reassembly (bounded), HTTP sniffing, request framing loop |
+| `src/stream.rs` | Per-flow TCP reassembly (bounded); demux HTTP/1, TLS handshake, h2c |
+| `src/tls.rs` | TLS ClientHello/ServerHello parser: SNI, ALPN, JA3/JA3S |
+| `src/dns.rs` | DNS query/response header + question parser, qtype names |
+| `src/http2.rs` | Cleartext HTTP/2 (h2c) framing + HPACK decoder → `HttpRequest` |
 | `src/http.rs` | HTTP/1 request parser + protocol validation issues |
 | `src/rules.rs` | ModSecurity/CRS-subset `.conf` loader: SecRule/chains/vars/transforms/operators/paranoia/anomaly scoring |
 | `src/engine.rs` | `WebEngine`: targets, normalization, built-in pack, CRS rules + shadow pack, verdicts |

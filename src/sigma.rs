@@ -111,16 +111,22 @@ impl SigmaEngine {
     /// rate limit (per_rule_rate_limit_per_min matches/minute; if 0 => unlimited;
     /// suppressed matches increment suppressed_count). At most one SigmaMatch per rule.
     pub fn inspect(&mut self, req: &HttpRequest, key: &FlowKey) -> Vec<SigmaMatch> {
+        let fields = build_event_map(req, key);
+        self.inspect_fields(&fields)
+    }
+
+    /// Evaluate all loaded rules against an event field map (lowercase keys, string values).
+    /// Same rate limiting and dedupe semantics as `inspect`.
+    pub fn inspect_fields(&mut self, fields: &HashMap<String, String>) -> Vec<SigmaMatch> {
         if self.rules.is_empty() {
             return Vec::new();
         }
-        let ev = build_event_map(req, key);
         let now = Instant::now();
         let limit = self.rate_limit_per_min;
         let mut out = Vec::new();
         let mut suppressed_add = 0u64;
         for rule in self.rules.iter_mut() {
-            let results: Vec<bool> = rule.selections.iter().map(|s| s.matches(&ev)).collect();
+            let results: Vec<bool> = rule.selections.iter().map(|s| s.matches(fields)).collect();
             if !eval_cond(&rule.condition, &rule.names, &results) {
                 continue;
             }
@@ -1394,6 +1400,67 @@ detection:
         );
         let eng = SigmaEngine::from_config(&cfg_for(&dir, 0)).unwrap();
         assert_eq!(eng.rule_count(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_fields_evaluates_protocol_events() {
+        let dir = tmp_dir("fields");
+        write_rule(
+            &dir,
+            "sni.yml",
+            r#"
+title: Evil SNI
+id: evil-sni
+level: high
+detection:
+  selection:
+    sni: evil.example
+  condition: selection
+"#,
+        );
+        write_rule(
+            &dir,
+            "tunnel-query.yml",
+            r#"
+title: Tunnel Query
+id: tunnel-query
+level: medium
+detection:
+  selection:
+    query|contains: '.tunnel.'
+  condition: selection
+"#,
+        );
+        let mut eng = SigmaEngine::from_config(&cfg_for(&dir, 0)).unwrap();
+        assert_eq!(eng.rule_count(), 2);
+
+        let mut fields = HashMap::new();
+        fields.insert("sni".to_string(), "evil.example".to_string());
+        fields.insert("query".to_string(), "x.tunnel.abc".to_string());
+        let m = eng.inspect_fields(&fields);
+        assert_eq!(m.len(), 2);
+        let sni = m.iter().find(|m| m.rule_id == "evil-sni").unwrap();
+        assert_eq!(sni.title, "Evil SNI");
+        assert_eq!(sni.severity, Severity::High);
+        let q = m.iter().find(|m| m.rule_id == "tunnel-query").unwrap();
+        assert_eq!(q.title, "Tunnel Query");
+        assert_eq!(q.severity, Severity::Medium);
+
+        let mut clean = HashMap::new();
+        clean.insert("sni".to_string(), "ok.example".to_string());
+        assert!(eng.inspect_fields(&clean).is_empty());
+
+        // Rate limit: limit 1, sni-only fields match one rule; second call suppressed.
+        let mut limited = SigmaEngine::from_config(&cfg_for(&dir, 1)).unwrap();
+        let mut only_sni = HashMap::new();
+        only_sni.insert("sni".to_string(), "evil.example".to_string());
+        let m = limited.inspect_fields(&only_sni);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].rule_id, "evil-sni");
+        assert!(limited.inspect_fields(&only_sni).is_empty());
+        assert_eq!(limited.suppressed_count(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

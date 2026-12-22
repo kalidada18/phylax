@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use crate::config::AnomalyConfig;
+use crate::dns::DnsEvent;
 use crate::event::Severity;
 use crate::http::HttpRequest;
 use crate::packet::FlowKey;
@@ -28,6 +29,12 @@ const Z_THRESHOLD: f64 = 4.0;
 const STD_FLOOR: f64 = 0.5;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+// ponytail: fixed DNS tunneling heuristic; tune from --learn/traffic.
+const DNS_MIN_QNAME_LEN: usize = 40;
+const DNS_ENTROPY_THRESHOLD: f64 = 3.5;
+const DNS_MIN_LONG_HIGH_ENTROPY: u32 = 5;
+const DNS_MIN_DISTINCT_LONG: usize = 10;
 
 struct WebState {
     window_start: Instant,
@@ -67,6 +74,28 @@ struct ConsecState {
     last_seen: Instant,
 }
 
+struct DnsState {
+    window_start: Instant,
+    queries: u32,
+    long_high_entropy: u32,
+    distinct_long: HashSet<u64>,
+    alerted: bool,
+    last_seen: Instant,
+}
+
+impl DnsState {
+    fn new(now: Instant) -> Self {
+        DnsState {
+            window_start: now,
+            queries: 0,
+            long_high_entropy: 0,
+            distinct_long: HashSet::new(),
+            alerted: false,
+            last_seen: now,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Welford {
     count: u64,
@@ -93,6 +122,7 @@ pub struct AnomalyEngine {
     web_scan_detector: bool,
     web: HashMap<IpAddr, WebState>,
     flow: HashMap<IpAddr, ConsecState>,
+    dns: HashMap<IpAddr, DnsState>,
     baseline: Welford,
     calls: u64,
     started: Instant,
@@ -109,6 +139,7 @@ impl AnomalyEngine {
             web_scan_detector: cfg.web_scan_detector,
             web: HashMap::new(),
             flow: HashMap::new(),
+            dns: HashMap::new(),
             baseline: Welford::default(),
             calls: 0,
             started: Instant::now(),
@@ -235,12 +266,57 @@ impl AnomalyEngine {
         hit
     }
 
+    /// Per-source DNS tunneling heuristic (60s window): long high-entropy qnames or many distinct long subdomains.
+    pub fn on_dns(&mut self, src: IpAddr, ev: &DnsEvent) -> Option<AnomalyHit> {
+        if !self.enabled || ev.is_response {
+            return None;
+        }
+        let now = Instant::now();
+        let state = self.dns_state_mut(src, now);
+        if now.saturating_duration_since(state.window_start) >= WINDOW {
+            *state = DnsState::new(now);
+        }
+        state.last_seen = now;
+        state.queries += 1;
+        if ev.qname.len() >= DNS_MIN_QNAME_LEN
+            && shannon_entropy(ev.qname.as_bytes()) >= DNS_ENTROPY_THRESHOLD
+        {
+            state.long_high_entropy += 1;
+            let mut hasher = DefaultHasher::new();
+            ev.qname.hash(&mut hasher);
+            state.distinct_long.insert(hasher.finish());
+        }
+        if state.alerted {
+            return None;
+        }
+        if state.long_high_entropy >= DNS_MIN_LONG_HIGH_ENTROPY
+            || state.distinct_long.len() >= DNS_MIN_DISTINCT_LONG
+        {
+            state.alerted = true;
+            return Some(AnomalyHit {
+                signature_id: "anomaly.dns_tunnel",
+                signature_name: format!(
+                    "Possible DNS tunneling: {} queries, {} long/high-entropy, {} distinct in {}s from {}",
+                    state.queries,
+                    state.long_high_entropy,
+                    state.distinct_long.len(),
+                    WINDOW.as_secs(),
+                    src
+                ),
+                severity: Severity::Medium,
+            });
+        }
+        None
+    }
+
     /// Drop idle state (call periodically).
     pub fn evict_idle(&mut self) {
         let now = Instant::now();
         self.web
             .retain(|_, s| now.saturating_duration_since(s.last_seen) < IDLE_TIMEOUT);
         self.flow
+            .retain(|_, s| now.saturating_duration_since(s.last_seen) < IDLE_TIMEOUT);
+        self.dns
             .retain(|_, s| now.saturating_duration_since(s.last_seen) < IDLE_TIMEOUT);
     }
 
@@ -282,6 +358,24 @@ impl AnomalyEngine {
         self.flow
             .entry(src)
             .or_insert_with(|| ConsecState { consecutive: 0, last_seen: now })
+    }
+
+    // ponytail: O(n) evict-oldest at cap; heap/LRU if this shows up in a profile.
+    fn dns_state_mut(&mut self, src: IpAddr, now: Instant) -> &mut DnsState {
+        let cap = self.max_entries.max(1);
+        if !self.dns.contains_key(&src) && self.dns.len() >= cap {
+            if let Some(oldest) = self
+                .dns
+                .iter()
+                .min_by_key(|(_, s)| s.last_seen)
+                .map(|(k, _)| *k)
+            {
+                self.dns.remove(&oldest);
+            }
+        }
+        self.dns
+            .entry(src)
+            .or_insert_with(|| DnsState::new(now))
     }
 }
 
@@ -428,5 +522,68 @@ mod tests {
         assert_eq!(hit.signature_id, "anomaly.flow");
         // 62nd call is skipped, so even an outlier returns None.
         assert!(eng.on_flow(&key, 1_000_000, 100, 2000).is_none());
+    }
+
+    fn dns_query(qname: &str) -> DnsEvent {
+        DnsEvent {
+            qname: qname.to_string(),
+            qtype: 1,
+            qclass: 1,
+            txid: 0,
+            is_response: false,
+            rcode: 0,
+        }
+    }
+
+    fn long_qname(i: usize) -> String {
+        let hex = b"0123456789abcdef";
+        let label: String = (0..40).map(|j| hex[(j + i * 7) % 16] as char).collect();
+        format!("{}.tunnel.example", label)
+    }
+
+    #[test]
+    fn dns_disabled_returns_none() {
+        let mut cfg = AnomalyConfig::default();
+        cfg.enabled = false;
+        let mut eng = AnomalyEngine::new(&cfg);
+        let src: IpAddr = "10.0.0.1".parse().unwrap();
+        for i in 0..20 {
+            assert!(eng.on_dns(src, &dns_query(&long_qname(i))).is_none());
+        }
+    }
+
+    #[test]
+    fn dns_benign_queries_do_not_trigger() {
+        let cfg = AnomalyConfig::default();
+        let mut eng = AnomalyEngine::new(&cfg);
+        let src: IpAddr = "10.0.0.5".parse().unwrap();
+        for _ in 0..3 {
+            assert!(eng.on_dns(src, &dns_query("www.example.com")).is_none());
+        }
+        // Responses are ignored.
+        for i in 0..20 {
+            let mut ev = dns_query(&long_qname(i));
+            ev.is_response = true;
+            assert!(eng.on_dns(src, &ev).is_none());
+        }
+        eng.evict_idle();
+    }
+
+    #[test]
+    fn dns_tunnel_triggers_once_per_window() {
+        let cfg = AnomalyConfig::default();
+        let mut eng = AnomalyEngine::new(&cfg);
+        let src: IpAddr = "10.0.0.9".parse().unwrap();
+        let mut hits = 0;
+        for i in 0..8 {
+            if let Some(hit) = eng.on_dns(src, &dns_query(&long_qname(i))) {
+                assert_eq!(hit.signature_id, "anomaly.dns_tunnel");
+                assert_eq!(hit.severity, Severity::Medium);
+                assert!(hit.signature_name.starts_with("Possible DNS tunneling:"));
+                assert!(hit.signature_name.contains("5 long/high-entropy"));
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 1);
     }
 }
