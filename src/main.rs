@@ -888,12 +888,18 @@ fn main() {
         None
     };
 
-    let sink = EventSink::new(
+    let mut sink = EventSink::new(
         DEDUPE_WINDOW,
         env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string()),
         env!("CARGO_PKG_VERSION").to_string(),
         "crs-subset-v1".to_string(),
     );
+    if !cfg.output.alert_log.is_empty() {
+        match sink.set_alert_log(Path::new(&cfg.output.alert_log)) {
+            Ok(()) => eprintln!("phylax: alert log (fast.log format) -> {}", cfg.output.alert_log),
+            Err(e) => eprintln!("phylax: alert log {}: {} (disabled)", cfg.output.alert_log, e),
+        }
+    }
 
     let limits = HttpLimits {
         max_header_count: cfg.http.max_header_count,

@@ -1,5 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::config::CrsConfig;
 use crate::event::Severity;
@@ -8,6 +11,13 @@ use crate::rules::RuleSet;
 
 const DEFAULT_THRESHOLD: i32 = 5;
 const DEFAULT_OUTBOUND_THRESHOLD: i32 = 4;
+const DEFAULT_PER_RULE_RATE_LIMIT: u32 = 100;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+struct RateWindow {
+    window_start: Instant,
+    count: u32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleMatch {
@@ -44,6 +54,9 @@ pub struct WebEngine {
     threshold: i32,
     outbound_threshold: i32,
     paranoia_level: u8,
+    rate_limit_per_min: u32,
+    rate_state: Mutex<HashMap<u32, RateWindow>>,
+    suppressed: AtomicU64,
 }
 
 impl WebEngine {
@@ -58,6 +71,9 @@ impl WebEngine {
             threshold,
             outbound_threshold: DEFAULT_OUTBOUND_THRESHOLD,
             paranoia_level: 1,
+            rate_limit_per_min: DEFAULT_PER_RULE_RATE_LIMIT,
+            rate_state: Mutex::new(HashMap::new()),
+            suppressed: AtomicU64::new(0),
         }
     }
 
@@ -102,11 +118,49 @@ impl WebEngine {
             threshold,
             outbound_threshold,
             paranoia_level,
+            rate_limit_per_min: cfg.per_rule_rate_limit_per_min,
+            rate_state: Mutex::new(HashMap::new()),
+            suppressed: AtomicU64::new(0),
         })
     }
 
+    fn apply_rate_limit(&self, matches: Vec<RuleMatch>) -> Vec<RuleMatch> {
+        if self.rate_limit_per_min == 0 {
+            return matches;
+        }
+        let mut state = match self.rate_state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        let limit = self.rate_limit_per_min;
+        let mut kept = Vec::with_capacity(matches.len());
+        for m in matches {
+            let entry = state.entry(m.rule_id).or_insert(RateWindow {
+                window_start: now,
+                count: 0,
+            });
+            if now.saturating_duration_since(entry.window_start) >= RATE_WINDOW {
+                entry.window_start = now;
+                entry.count = 0;
+            }
+            if entry.count >= limit {
+                self.suppressed.fetch_add(1, Ordering::Relaxed);
+            } else {
+                entry.count += 1;
+                kept.push(m);
+            }
+        }
+        // ponytail: fixed-window map grows with distinct rule_ids; prune expired
+        // entries once it passes 10k (bounded by rule count in practice).
+        if state.len() > 10_000 {
+            state.retain(|_, w| now.saturating_duration_since(w.window_start) < RATE_WINDOW);
+        }
+        kept
+    }
+
     pub fn inspect(&self, req: &HttpRequest) -> Verdict {
-        let matches = self.rules.inspect(req);
+        let matches = self.apply_rate_limit(self.rules.inspect(req));
         let score: i32 = matches.iter().map(|m| m.score).sum();
         Verdict {
             matches,
@@ -117,7 +171,7 @@ impl WebEngine {
     }
 
     pub fn inspect_response(&self, req: &HttpRequest, resp: &HttpResponse) -> Verdict {
-        let matches = self.rules.inspect_outbound(req, resp);
+        let matches = self.apply_rate_limit(self.rules.inspect_outbound(req, resp));
         let score: i32 = matches.iter().map(|m| m.score).sum();
         Verdict {
             matches,
@@ -140,6 +194,14 @@ impl WebEngine {
 
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    pub fn suppressed_count(&self) -> u64 {
+        self.suppressed.load(Ordering::Relaxed)
+    }
+
+    pub fn rate_limit_per_min(&self) -> u32 {
+        self.rate_limit_per_min
     }
 }
 
@@ -763,5 +825,70 @@ SecRule ARGS "@contains leak" "id:960006,msg:'outbound args',severity:'CRITICAL'
         let mut cfg2 = CrsConfig::default();
         cfg2.shadow_pack = "/definitely/not/here/phylax-shadow.conf".to_string();
         assert!(WebEngine::from_config(&cfg2).is_err());
+    }
+
+    #[test]
+    fn per_rule_rate_limit_suppresses_repeats() {
+        let path = temp_conf(
+            "rate-limit",
+            "SecRule ARGS \"@contains spam\" \"id:970001,msg:'spam',severity:'CRITICAL'\"\n\
+             SecRule ARGS \"@contains eggs\" \"id:970002,msg:'eggs',severity:'CRITICAL'\"\n",
+        );
+        let cfg = CrsConfig {
+            rule_pack: path.to_string_lossy().into_owned(),
+            per_rule_rate_limit_per_min: 1,
+            ..Default::default()
+        };
+        let engine = WebEngine::from_config(&cfg).unwrap();
+
+        let spam = get("/?q=spam", "q=spam");
+        let first = engine.inspect(&spam);
+        assert!(first.attack);
+        assert_eq!(first.matches.len(), 1);
+        assert!(has_rule(&first, 970001));
+
+        let second = engine.inspect(&spam);
+        assert!(!second.attack);
+        assert!(second.matches.is_empty());
+        assert_eq!(engine.suppressed_count(), 1);
+
+        // A different rule id has its own window.
+        let eggs = get("/?q=eggs", "q=eggs");
+        let eggs_first = engine.inspect(&eggs);
+        assert!(eggs_first.attack);
+        assert!(has_rule(&eggs_first, 970002));
+        let eggs_second = engine.inspect(&eggs);
+        assert!(!eggs_second.attack);
+        assert!(eggs_second.matches.is_empty());
+        assert_eq!(engine.suppressed_count(), 2);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rate_limit_applies_to_responses() {
+        let path = temp_conf(
+            "rate-limit-resp",
+            "SecRule RESPONSE_BODY \"@contains leak\" \"id:970003,msg:'resp leak',severity:'CRITICAL',phase:4\"\n",
+        );
+        let cfg = CrsConfig {
+            rule_pack: path.to_string_lossy().into_owned(),
+            per_rule_rate_limit_per_min: 1,
+            ..Default::default()
+        };
+        let engine = WebEngine::from_config(&cfg).unwrap();
+        let req = get("/", "");
+        let r = resp(200, &[], b"password leak");
+
+        let first = engine.inspect_response(&req, &r);
+        assert!(first.attack);
+        assert!(has_rule(&first, 970003));
+
+        let second = engine.inspect_response(&req, &r);
+        assert!(!second.attack);
+        assert!(second.matches.is_empty());
+        assert_eq!(engine.suppressed_count(), 1);
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

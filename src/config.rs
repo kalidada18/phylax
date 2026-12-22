@@ -15,6 +15,7 @@ pub struct Config {
     pub admin: AdminConfig,
     pub ioc: IocConfig,
     pub sigma: SigmaConfig,
+    pub output: OutputConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -84,6 +85,7 @@ pub struct CrsConfig {
     pub rule_pack: String,
     pub shadow_pack: String,
     pub mode: String,
+    pub per_rule_rate_limit_per_min: u32,
 }
 
 impl Default for CrsConfig {
@@ -96,6 +98,7 @@ impl Default for CrsConfig {
             rule_pack: String::new(),
             shadow_pack: String::new(),
             mode: "scoring".to_string(),
+            per_rule_rate_limit_per_min: 100,
         }
     }
 }
@@ -195,6 +198,19 @@ pub struct SigmaConfig {
     pub enabled: bool,
     pub rules_dir: String,
     pub per_rule_rate_limit_per_min: u32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutputConfig {
+    /// Suricata fast.log-style alert file. Empty string disables it.
+    pub alert_log: String,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        OutputConfig { alert_log: "/var/log/phylax/alerts.log".to_string() }
+    }
 }
 
 impl Default for SigmaConfig {

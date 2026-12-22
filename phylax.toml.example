@@ -25,6 +25,7 @@ outbound_threshold = 4
 rule_pack = ""
 shadow_pack = ""
 mode = "scoring"
+per_rule_rate_limit_per_min = 100
 
 [response]
 enabled = true
@@ -60,3 +61,7 @@ path = ""
 enabled = true
 rules_dir = "/etc/phylax/sigma"
 per_rule_rate_limit_per_min = 100
+
+[output]
+# Suricata fast.log-style alert file; empty string disables
+alert_log = "/var/log/phylax/alerts.log"

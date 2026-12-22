@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::net::IpAddr;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,6 +130,7 @@ pub struct EventSink {
     last_emit: HashMap<(String, IpAddr, IpAddr, u8), Instant>,
     suppressed: u64,
     next_id: u64,
+    alert_log: Option<BufWriter<File>>,
 }
 
 impl EventSink {
@@ -144,7 +148,20 @@ impl EventSink {
             last_emit: HashMap::new(),
             suppressed: 0,
             next_id: 0,
+            alert_log: None,
         }
+    }
+
+    /// Open (append) a Suricata fast.log-style alert file. Creates parent directories.
+    pub fn set_alert_log(&mut self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        self.alert_log = Some(BufWriter::new(file));
+        Ok(())
     }
 
     /// Fill defaults (ts, event_id, host_id, sensor_version, rule_pack_version if empty/0),
@@ -177,12 +194,110 @@ impl EventSink {
         }
         self.last_emit.insert(key, Instant::now());
         println!("{}", ev.to_json());
+        if !ev.category.starts_with("response") {
+            if let Some(w) = self.alert_log.as_mut() {
+                let line = suricata_fast_line(&ev);
+                if writeln!(w, "{}", line).is_ok() {
+                    let _ = w.flush();
+                }
+            }
+        }
         true
     }
 
     pub fn deduped_count(&self) -> u64 {
         self.suppressed
     }
+}
+
+/// Suricata fast.log-compatible single alert line:
+/// `MM/DD/YYYY-HH:MM:SS.ffffff  [**] [1:<sid>:1] <msg> [**] [Classification: <cat>] [Priority: <p>] {TCP} src:port -> dst:port`
+pub fn suricata_fast_line(ev: &Event) -> String {
+    format!(
+        "{}  [**] [1:{}:1] {} [**] [Classification: {}] [Priority: {}] {{{}}} {}:{} -> {}:{}",
+        fast_timestamp(ev.ts),
+        suricata_sid(&ev.signature_id),
+        ev.signature_name,
+        classification(&ev.category),
+        priority(ev.severity),
+        proto_name(ev.proto),
+        ev.src,
+        ev.sport,
+        ev.dst,
+        ev.dport
+    )
+}
+
+fn priority(s: Severity) -> u8 {
+    match s {
+        Severity::Critical | Severity::High => 1,
+        Severity::Medium => 2,
+        Severity::Low | Severity::Info => 3,
+    }
+}
+
+fn proto_name(proto: u8) -> &'static str {
+    match proto {
+        6 => "TCP",
+        17 => "UDP",
+        1 => "ICMP",
+        _ => "IP",
+    }
+}
+
+fn classification(category: &str) -> &'static str {
+    match category {
+        "web_attack" => "Web Application Attack",
+        "web_shadow" => "Shadow Rule Match",
+        "protocol_abuse" => "Protocol Abuse",
+        "sigma" => "Sigma Rule Match",
+        "ioc" => "Threat Intel Match",
+        "payload" => "Payload Signature",
+        "anomaly" => "Behavioral Anomaly",
+        "response" => "Response Action",
+        _ => "Misc Activity",
+    }
+}
+
+fn suricata_sid(signature_id: &str) -> u32 {
+    if let Ok(n) = signature_id.parse::<u32>() {
+        return n;
+    }
+    let mut h: u32 = 2166136261;
+    for b in signature_id.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    0x4000_0000 | (h & 0x3fff_ffff)
+}
+
+/// UTC fast.log timestamp `MM/DD/YYYY-HH:MM:SS.ffffff`.
+fn fast_timestamp(ts_ms: u64) -> String {
+    let secs = (ts_ms / 1000) as i64;
+    let micros = (ts_ms % 1000) * 1000;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    format!(
+        "{:02}/{:02}/{:04}-{:02}:{:02}:{:02}.{:06}",
+        m, d, y, hh, mm, ss, micros
+    )
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 #[cfg(test)]
@@ -249,6 +364,52 @@ mod tests {
         assert!(j.contains(r#""signature_name":"a\"b\nc\\d""#), "{j}");
         assert!(j.starts_with('{') && j.ends_with('}'));
         assert!(!j.contains('\n'));
+    }
+
+    #[test]
+    fn suricata_fast_line_format() {
+        let ev = sample();
+        let line = suricata_fast_line(&ev);
+        assert!(line.starts_with("11/14/2023-22:13:20.000000  [**] [1:942100:1] SQLi"), "{}", line);
+        assert!(line.contains("[Classification: Web Application Attack]"), "{}", line);
+        assert!(line.contains("[Priority: 1]"), "{}", line);
+        assert!(line.ends_with("{TCP} 1.2.3.4:12345 -> 10.0.0.1:80"), "{}", line);
+
+        let mut sigma = sample();
+        sigma.category = "sigma".to_string();
+        sigma.signature_id = "phylax-demo-scanner".to_string();
+        sigma.severity = Severity::Medium;
+        sigma.proto = 17;
+        let line = suricata_fast_line(&sigma);
+        assert!(line.contains("[Classification: Sigma Rule Match]"), "{}", line);
+        assert!(line.contains("[Priority: 2]"), "{}", line);
+        assert!(line.contains("{UDP}"), "{}", line);
+        let sid_part = line.split("[1:").nth(1).unwrap().split(':').next().unwrap();
+        assert!(sid_part.parse::<u32>().unwrap() >= 0x4000_0000, "{}", line);
+    }
+
+    #[test]
+    fn alert_log_file_written_for_alerts_not_responses() {
+        let dir = std::env::temp_dir().join(format!("phylax-alertlog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("alerts.log");
+        let mut sink = EventSink::new(
+            Duration::from_secs(60),
+            "host".into(),
+            "0.1.0".into(),
+            "rp".into(),
+        );
+        sink.set_alert_log(&path).unwrap();
+        assert!(sink.emit(sample()));
+        let mut resp = sample();
+        resp.category = "response".to_string();
+        resp.signature_id = "response.block".to_string();
+        resp.src = "9.9.9.9".parse().unwrap();
+        assert!(sink.emit(resp));
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("[1:942100:1] SQLi"), "{}", content);
+        assert_eq!(content.lines().count(), 1, "{}", content);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3,12 +3,12 @@
 //! ponytail: supports the ModSecurity/CRS subset that maps onto the existing
 //! target model: SecRule with @rx/@contains/@eq/@within/@beginsWith/@endsWith/
 //! @pm/@detectSQLi/@detectXSS/@unconditionalMatch, transforms, chains, PL
-//! tags, and tx.anomaly_score setvars. Phases 1/2 run inbound (`inspect`),
-//! phases 3/4 run outbound (`inspect_outbound`); phase 5 is ignored. Captures/
-//! TX vars/collections beyond the listed targets are unsupported and their
-//! rules are skipped with a warning.
+//! tags, setvars (tx.* runtime vars), and chains. Phases 1/2 run inbound
+//! (`inspect`), phases 3/4 run outbound (`inspect_outbound`); phase 5 is
+//! ignored. Captures/collections beyond the listed targets are unsupported
+//! and their rules are skipped with a warning.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -52,6 +52,13 @@ pub struct Rule {
     score: i32,
     phase: u8,
     conds: Vec<RuleCond>,
+    setvars: Vec<SetVar>,
+}
+
+#[derive(Clone, Debug)]
+enum SetVar {
+    Set { name: String, value: String },
+    Add { name: String, delta: i64 },
 }
 
 pub struct RuleCond {
@@ -75,6 +82,7 @@ enum Var {
     ResponseHeaders,
     ResponseBody,
     ResponseStatus,
+    Tx,
 }
 
 impl Var {
@@ -90,6 +98,7 @@ impl Var {
             Var::ResponseHeaders => "RESPONSE_HEADERS",
             Var::ResponseBody => "RESPONSE_BODY",
             Var::ResponseStatus => "RESPONSE_STATUS",
+            Var::Tx => "TX",
         }
     }
 }
@@ -110,6 +119,12 @@ pub enum Transform {
     RemoveNulls,
     CompressWhitespace,
     Trim,
+    JsDecode,
+    CssDecode,
+    Base64Decode,
+    Utf8ToUnicode,
+    EscapeSeqDecode,
+    NormalizePath,
 }
 
 impl Transform {
@@ -122,12 +137,19 @@ impl Transform {
             Transform::RemoveNulls => remove_nulls(s),
             Transform::CompressWhitespace => compress_whitespace(s),
             Transform::Trim => s.trim().to_string(),
+            Transform::JsDecode => js_decode(s),
+            Transform::CssDecode => css_decode(s),
+            Transform::Base64Decode => base64_decode(s),
+            Transform::Utf8ToUnicode => utf8_to_unicode(s),
+            Transform::EscapeSeqDecode => escape_seq_decode(s),
+            Transform::NormalizePath => normalize_path(s),
         }
     }
 }
 
 pub enum Operator {
     Rx(Regex),
+    FancyRx(fancy_regex::Regex),
     Contains(String),
     Eq(String),
     Within(String),
@@ -145,6 +167,7 @@ impl Operator {
             Operator::Rx(re) | Operator::DetectSqli(re) | Operator::DetectXss(re) => {
                 re.is_match(val)
             }
+            Operator::FancyRx(re) => re.is_match(val).unwrap_or(false),
             Operator::Contains(s) => val.to_lowercase().contains(s),
             Operator::Eq(s) => val.to_lowercase() == *s,
             Operator::Within(s) => s.contains(&val.to_lowercase()),
@@ -169,7 +192,10 @@ impl VarSpec {
             Some(sel) => match &t.name {
                 // HTTP header names are case-insensitive; ARGS names are exact.
                 Some(n)
-                    if matches!(self.var, Var::RequestHeaders | Var::ResponseHeaders) =>
+                    if matches!(
+                        self.var,
+                        Var::RequestHeaders | Var::ResponseHeaders | Var::Tx
+                    ) =>
                 {
                     n.eq_ignore_ascii_case(sel)
                 }
@@ -346,13 +372,15 @@ impl RuleSet {
             files.push(path.to_path_buf());
         }
         let mut rules = Vec::new();
+        let mut updates = Vec::new();
         let mut stats = LoadStats::default();
         for file in files {
             let text = fs::read_to_string(&file)
                 .map_err(|e| format!("{}: {}", file.display(), e))?;
             let label = file.display().to_string();
-            parse_into(&text, &label, paranoia_level, &mut stats, &mut rules);
+            parse_into(&text, &label, paranoia_level, &mut stats, &mut rules, &mut updates);
         }
+        apply_target_updates(&mut rules, &updates);
         stats.loaded = rules.len();
         Ok((RuleSet { rules }, stats))
     }
@@ -374,23 +402,125 @@ impl RuleSet {
     fn match_rules<F: Fn(u8) -> bool>(&self, targets: &[Target], include: F) -> Vec<RuleMatch> {
         let mut matches = Vec::new();
         let mut seen: HashSet<(u32, String)> = HashSet::new();
+        let mut tx: HashMap<String, String> = HashMap::new();
         for rule in &self.rules {
             if !include(rule.phase) {
                 continue;
             }
-            for target in rule.matched_targets(targets) {
+            // TX entries are exposed as targets so rules see values set by
+            // earlier rules in this pass.
+            let combined: Option<Vec<Target>> = if tx.is_empty() {
+                None
+            } else {
+                let mut all = targets.to_vec();
+                let mut entries: Vec<(&String, &String)> = tx.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                for (k, v) in entries {
+                    all.push(Target {
+                        label: "TX",
+                        name: Some(k.clone()),
+                        raw: v.clone(),
+                        normalized: normalize_tx(v),
+                    });
+                }
+                Some(all)
+            };
+            let eval_targets: &[Target] = combined.as_deref().unwrap_or(targets);
+            let hits = rule.matched_targets(eval_targets);
+            for target in &hits {
                 if seen.insert((rule.id, target.clone())) {
                     matches.push(RuleMatch {
                         rule_id: rule.id,
                         message: rule.msg.clone(),
                         severity: rule.severity,
                         score: rule.score,
-                        target,
+                        target: target.clone(),
                     });
+                }
+            }
+            if !hits.is_empty() {
+                for sv in &rule.setvars {
+                    apply_setvar(&mut tx, sv);
                 }
             }
         }
         matches
+    }
+}
+
+// ponytail: engine::normalize is private; same pipeline, TX values only.
+fn normalize_tx(input: &str) -> String {
+    let decoded = url_decode(&url_decode(input));
+    let entities = html_entity_decode(&decoded);
+    let no_nulls = remove_nulls(&entities);
+    compress_whitespace(&no_nulls.to_lowercase())
+}
+
+fn apply_setvar(tx: &mut HashMap<String, String>, sv: &SetVar) {
+    match sv {
+        SetVar::Set { name, value } => {
+            let expanded = expand_tx_macros(value, tx);
+            tx.insert(name.clone(), expanded);
+        }
+        SetVar::Add { name, delta } => {
+            let current = tx
+                .get(name)
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            tx.insert(name.clone(), (current + delta).to_string());
+        }
+    }
+}
+
+fn expand_tx_macros(value: &str, tx: &HashMap<String, String>) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if let Some(rel_end) = value[i + 2..].find('}') {
+                let inner = value[i + 2..i + 2 + rel_end].trim().to_ascii_lowercase();
+                if let Some(name) = inner.strip_prefix("tx.") {
+                    let resolved = match name {
+                        "critical_anomaly_score" => "5",
+                        "error_anomaly_score" => "4",
+                        "warning_anomaly_score" => "3",
+                        "notice_anomaly_score" => "2",
+                        "info_anomaly_score" => "1",
+                        other => tx.get(other).map(|s| s.as_str()).unwrap_or(""),
+                    };
+                    out.push_str(resolved);
+                }
+                i += 2 + rel_end + 1;
+                continue;
+            }
+        }
+        let ch = value[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+struct TargetUpdate {
+    id: u32,
+    spec: String,
+}
+
+fn apply_target_updates(rules: &mut [Rule], updates: &[TargetUpdate]) {
+    for upd in updates {
+        let specs = match parse_vars(&upd.spec) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        for rule in rules.iter_mut() {
+            if rule.id != upd.id {
+                continue;
+            }
+            for cond in &mut rule.conds {
+                cond.vars.extend(specs.iter().cloned());
+            }
+        }
     }
 }
 
@@ -425,6 +555,7 @@ fn builtin_rule(id: u32, msg: &str, severity: Severity, score: i32, pattern: &st
         score,
         phase: 2,
         conds: vec![cond],
+        setvars: Vec::new(),
     }
 }
 
@@ -452,6 +583,20 @@ fn compile_regex(pattern: &str) -> Result<Regex, String> {
         .size_limit(REGEX_SIZE_LIMIT)
         .build()
         .map_err(|e| format!("regex compile: {}", e))
+}
+
+fn compile_rx(pattern: &str) -> Result<Operator, String> {
+    if let Ok(re) = RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+    {
+        return Ok(Operator::Rx(re));
+    }
+    match fancy_regex::Regex::new(&format!("(?i){}", pattern)) {
+        Ok(re) => Ok(Operator::FancyRx(re)),
+        Err(e) => Err(format!("regex compile: {}", e)),
+    }
 }
 
 fn url_decode_uni(input: &str) -> String {
@@ -483,6 +628,295 @@ fn url_decode_uni(input: &str) -> String {
         i += 1;
     }
     url_decode(&String::from_utf8_lossy(&out))
+}
+
+fn parse_hex4(slice: &[u8]) -> Option<u32> {
+    if slice.len() < 4 {
+        return None;
+    }
+    let mut v = 0u32;
+    for &c in &slice[..4] {
+        v = (v << 4) | (hex_val(c)? as u32);
+    }
+    Some(v)
+}
+
+fn js_decode(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 >= b.len() {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let next = b[i + 1];
+        match next {
+            b'x' if i + 3 < b.len() => {
+                if let (Some(h), Some(l)) = (hex_val(b[i + 2]), hex_val(b[i + 3])) {
+                    if let Some(ch) = char::from_u32(((h as u32) << 4) | l as u32) {
+                        out.push(ch);
+                        i += 4;
+                        continue;
+                    }
+                }
+            }
+            b'u' if i + 5 < b.len() => {
+                if let Some(hi) = parse_hex4(&b[i + 2..i + 6]) {
+                    if (0xD800..=0xDBFF).contains(&hi) {
+                        if i + 11 < b.len() && b[i + 6] == b'\\' && b[i + 7] == b'u' {
+                            if let Some(lo) = parse_hex4(&b[i + 8..i + 12]) {
+                                if (0xDC00..=0xDFFF).contains(&lo) {
+                                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        out.push(ch);
+                                        i += 12;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(ch) = char::from_u32(hi) {
+                        out.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+            b'\'' => { out.push('\''); i += 2; continue; }
+            b'"' => { out.push('"'); i += 2; continue; }
+            b'\\' => { out.push('\\'); i += 2; continue; }
+            b'n' => { out.push('\n'); i += 2; continue; }
+            b'r' => { out.push('\r'); i += 2; continue; }
+            b't' => { out.push('\t'); i += 2; continue; }
+            b'b' => { out.push('\u{0008}'); i += 2; continue; }
+            b'f' => { out.push('\u{000C}'); i += 2; continue; }
+            b'v' => { out.push('\u{000B}'); i += 2; continue; }
+            b'0' => { out.push('\0'); i += 2; continue; }
+            _ => {}
+        }
+        // Invalid or truncated escape: leave the backslash literal.
+        out.push('\\');
+        i += 1;
+    }
+    out
+}
+
+fn css_decode(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if i + 1 >= b.len() {
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut code = 0u32;
+        let mut count = 0;
+        while j < b.len() && count < 6 {
+            match hex_val(b[j]) {
+                Some(h) => {
+                    code = (code << 4) | h as u32;
+                    j += 1;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        if count > 0 {
+            if j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+            i = j;
+            continue;
+        }
+        let ch = input[i + 1..].chars().next().unwrap();
+        out.push(ch);
+        i += 1 + ch.len_utf8();
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(input: &str) -> String {
+    let mut vals: Vec<u8> = Vec::new();
+    let mut saw_pad = false;
+    let mut pad = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            saw_pad = true;
+            pad += 1;
+            continue;
+        }
+        if saw_pad {
+            return input.to_string();
+        }
+        match b64_val(b) {
+            Some(v) => vals.push(v),
+            None => return input.to_string(),
+        }
+    }
+    if pad > 2 || (pad > 0 && vals.is_empty()) || vals.len() % 4 == 1 {
+        return input.to_string();
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    let mut i = 0;
+    while i + 4 <= vals.len() {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6)
+            | vals[i + 3] as u32;
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+        i += 4;
+    }
+    match vals.len() - i {
+        2 => {
+            let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+            out.push((n >> 16) as u8);
+        }
+        3 => {
+            let n = ((vals[i] as u32) << 18)
+                | ((vals[i + 1] as u32) << 12)
+                | ((vals[i + 2] as u32) << 6);
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+        }
+        _ => {}
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ponytail: approximation of ModSecurity's utf8toUnicode (per-char escape,
+// no locale/codepage handling).
+fn utf8_to_unicode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let c = ch as u32;
+        if c <= 0x7F {
+            out.push(ch);
+        } else if c <= 0xFFFF {
+            out.push_str(&format!("\\u{:04x}", c));
+        } else {
+            out.push_str(&format!("\\U{:08x}", c));
+        }
+    }
+    out
+}
+
+fn escape_seq_decode(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' || i + 1 >= b.len() {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let next = b[i + 1];
+        match next {
+            b'x' if i + 3 < b.len() => {
+                if let (Some(h), Some(l)) = (hex_val(b[i + 2]), hex_val(b[i + 3])) {
+                    if let Some(ch) = char::from_u32(((h as u32) << 4) | l as u32) {
+                        out.push(ch);
+                        i += 4;
+                        continue;
+                    }
+                }
+            }
+            b'u' if i + 5 < b.len() => {
+                if let Some(code) = parse_hex4(&b[i + 2..i + 6]) {
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+            b'0'..=b'7' => {
+                let mut j = i + 1;
+                let mut code = 0u32;
+                let mut count = 0;
+                while j < b.len() && count < 3 && (b'0'..=b'7').contains(&b[j]) {
+                    code = code * 8 + (b[j] - b'0') as u32;
+                    j += 1;
+                    count += 1;
+                }
+                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                i = j;
+                continue;
+            }
+            b'n' => { out.push('\n'); i += 2; continue; }
+            b'r' => { out.push('\r'); i += 2; continue; }
+            b't' => { out.push('\t'); i += 2; continue; }
+            b'b' => { out.push('\u{0008}'); i += 2; continue; }
+            b'f' => { out.push('\u{000C}'); i += 2; continue; }
+            b'v' => { out.push('\u{000B}'); i += 2; continue; }
+            b'\\' => { out.push('\\'); i += 2; continue; }
+            b'\'' => { out.push('\''); i += 2; continue; }
+            b'"' => { out.push('"'); i += 2; continue; }
+            _ => {}
+        }
+        out.push('\\');
+        i += 1;
+    }
+    out
+}
+
+fn normalize_path(input: &str) -> String {
+    let (path, query) = match input.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (input, None),
+    };
+    let path = path.replace('\\', "/");
+    let leading = path.starts_with('/');
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    let mut out = String::new();
+    if leading {
+        out.push('/');
+    }
+    out.push_str(&segs.join("/"));
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
 }
 
 // --- line joining / tokenizing / quoting helpers ---
@@ -676,12 +1110,17 @@ fn parse_vars(spec: &str) -> Result<Vec<VarSpec>, String> {
             "RESPONSE_HEADERS" => Var::ResponseHeaders,
             "RESPONSE_BODY" => Var::ResponseBody,
             "RESPONSE_STATUS" => Var::ResponseStatus,
+            "TX" => Var::Tx,
             other => return Err(format!("unsupported variable {}", other)),
         };
         if let Some(sel) = &selector {
             if !matches!(
                 var,
-                Var::Args | Var::RequestCookies | Var::RequestHeaders | Var::ResponseHeaders
+                Var::Args
+                    | Var::RequestCookies
+                    | Var::RequestHeaders
+                    | Var::ResponseHeaders
+                    | Var::Tx
             ) {
                 return Err(format!("selector not supported for {}", name_part));
             }
@@ -754,7 +1193,7 @@ fn parse_operator(tokens: &[String], idx: usize) -> Result<(Operator, bool, usiz
     }
     let arg = arg_tokens.join(" ");
     let op = match opcode_l.as_str() {
-        "@rx" => Operator::Rx(compile_regex(&arg)?),
+        "@rx" => compile_rx(&arg)?,
         "@contains" => Operator::Contains(arg.to_lowercase()),
         "@eq" => Operator::Eq(arg.to_lowercase()),
         "@within" => Operator::Within(arg.to_lowercase()),
@@ -784,6 +1223,7 @@ struct ParsedActions {
     severity: Option<Severity>,
     score_override: Option<i32>,
     transforms: Vec<Transform>,
+    setvars: Vec<SetVar>,
     chain: bool,
     skip_pl: bool,
     phase: u8,
@@ -796,6 +1236,7 @@ fn parse_actions(raw: &str, paranoia_level: u8) -> Result<ParsedActions, String>
         severity: None,
         score_override: None,
         transforms: Vec::new(),
+        setvars: Vec::new(),
         chain: false,
         skip_pl: false,
         phase: 2,
@@ -826,6 +1267,12 @@ fn parse_actions(raw: &str, paranoia_level: u8) -> Result<ParsedActions, String>
             "setvar" => {
                 if let Some(v) = parse_anomaly_setvar(&val) {
                     out.score_override = Some(out.score_override.unwrap_or(0) + v);
+                    out.setvars.push(SetVar::Add {
+                        name: "anomaly_score".to_string(),
+                        delta: v as i64,
+                    });
+                } else if let Some(sv) = parse_setvar_clause(&val) {
+                    out.setvars.push(sv);
                 }
             }
             "t" => {
@@ -902,9 +1349,58 @@ fn transform_from_str(s: &str) -> Option<Transform> {
         Some(Transform::CompressWhitespace)
     } else if key.eq_ignore_ascii_case("trim") {
         Some(Transform::Trim)
+    } else if key.eq_ignore_ascii_case("jsDecode") {
+        Some(Transform::JsDecode)
+    } else if key.eq_ignore_ascii_case("cssDecode") {
+        Some(Transform::CssDecode)
+    } else if key.eq_ignore_ascii_case("base64Decode") {
+        Some(Transform::Base64Decode)
+    } else if key.eq_ignore_ascii_case("utf8toUnicode") {
+        Some(Transform::Utf8ToUnicode)
+    } else if key.eq_ignore_ascii_case("escapeSeqDecode") {
+        Some(Transform::EscapeSeqDecode)
+    } else if key.eq_ignore_ascii_case("normalizePath") {
+        Some(Transform::NormalizePath)
     } else {
         None
     }
+}
+
+fn parse_setvar_clause(v: &str) -> Option<SetVar> {
+    let v = v.trim();
+    if v.is_empty() || v.starts_with('!') {
+        return None;
+    }
+    let (lhs, rhs) = v.split_once('=')?;
+    let raw_name = lhs.trim().to_ascii_lowercase();
+    let name = raw_name.strip_prefix("tx.").unwrap_or(raw_name.as_str()).to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let rhs = rhs.trim();
+    let (sign, rest) = if let Some(r) = rhs.strip_prefix('+') {
+        (1i64, r.trim())
+    } else if let Some(r) = rhs.strip_prefix('-') {
+        (-1i64, r.trim())
+    } else {
+        (0i64, rhs)
+    };
+    if sign != 0 {
+        let delta = if let Some(inner) = rest.strip_prefix("%{").and_then(|s| s.strip_suffix('}')) {
+            match inner.trim().to_ascii_lowercase().as_str() {
+                "tx.critical_anomaly_score" => 5,
+                "tx.error_anomaly_score" => 4,
+                "tx.warning_anomaly_score" => 3,
+                "tx.notice_anomaly_score" => 2,
+                "tx.info_anomaly_score" => 1,
+                _ => return None,
+            }
+        } else {
+            rest.parse::<i64>().ok()?
+        };
+        return Some(SetVar::Add { name, delta: sign * delta });
+    }
+    Some(SetVar::Set { name, value: rhs.to_string() })
 }
 
 fn parse_anomaly_setvar(v: &str) -> Option<i32> {
@@ -981,6 +1477,7 @@ fn parse_into(
     paranoia_level: u8,
     stats: &mut LoadStats,
     rules: &mut Vec<Rule>,
+    updates: &mut Vec<TargetUpdate>,
 ) {
     let mut pending: Option<Rule> = None;
     let mut dropping = false;
@@ -991,9 +1488,23 @@ fn parse_into(
         }
         let mut split = line.splitn(2, char::is_whitespace);
         let directive = split.next().unwrap_or("");
+        if directive.eq_ignore_ascii_case("SecRuleUpdateTargetById") {
+            let tokens = split_tokens(&line);
+            if tokens.len() >= 3 {
+                if let Ok(id) = unquote(&tokens[1]).parse::<u32>() {
+                    let spec = tokens[2..]
+                        .iter()
+                        .map(|t| unquote(t))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    updates.push(TargetUpdate { id, spec });
+                }
+            }
+            continue;
+        }
         if !directive.eq_ignore_ascii_case("SecRule") {
-            // SecAction, SecMarker, SecRuleEngine, SecRuleRemoveById,
-            // SecRuleUpdateTargetById and unknown directives are no-ops.
+            // ponytail: SecAction-driven TX init is not executed; SecMarker,
+            // SecRuleEngine, SecRuleRemoveById and unknown directives are no-ops.
             continue;
         }
         match parse_secrule(&line, paranoia_level) {
@@ -1043,6 +1554,7 @@ fn parse_into(
                         score,
                         phase: actions.phase,
                         conds: vec![cond],
+                        setvars: actions.setvars,
                     };
                     if actions.chain {
                         pending = Some(rule);
@@ -1075,7 +1587,9 @@ mod tests {
     fn load_text(text: &str, pl: u8) -> (RuleSet, LoadStats) {
         let mut rules = Vec::new();
         let mut stats = LoadStats::default();
-        parse_into(text, "<test>", pl, &mut stats, &mut rules);
+        let mut updates = Vec::new();
+        parse_into(text, "<test>", pl, &mut stats, &mut rules, &mut updates);
+        apply_target_updates(&mut rules, &updates);
         stats.loaded = rules.len();
         (RuleSet { rules }, stats)
     }
@@ -1258,7 +1772,7 @@ SecRule ARGS "@contains sevtest" "id:1047,msg:'setvar num',setvar:'tx.anomaly_sc
     fn invalid_rules_are_skipped_and_counted() {
         let conf = r#"
 SecRule ARGS
-SecRule ARGS "@rx (?=lookahead)foo" "id:1050,msg:'bad regex'"
+SecRule ARGS "@rx ([" "id:1050,msg:'bad regex'"
 SecRule ARGS "@contains x" "id:1051,msg:'bad transform',t:notARealTransform"
 SecRule REQUEST_FILENAME "@contains x" "id:1052,msg:'unsupported var'"
 SecRule ARGS "@contains ok" "id:1053,msg:'good'"
@@ -1349,6 +1863,184 @@ SecRule REQUEST_METHOD "@unconditionalMatch" "id:1082,msg:'always'"
         assert_eq!(m[0].rule_id, 1092);
         let missing = dir.join("does-not-exist.conf");
         assert!(RuleSet::load_path(&missing, 1).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_transforms_decode() {
+        // jsDecode: hex, unicode, surrogate pair, simple escapes, invalid literal.
+        assert_eq!(js_decode(r#"a\x41\u0042\u00e9"#), "aABé");
+        assert_eq!(js_decode(r#"\uD83D\uDE00"#), "😀");
+        assert_eq!(
+            js_decode(r#"\'\"\\\n\r\t\b\f\v\0"#),
+            "'\"\\\n\r\t\u{0008}\u{000C}\u{000B}\0"
+        );
+        assert_eq!(js_decode(r#"\xZZ\q"#), r#"\xZZ\q"#);
+        assert_eq!(js_decode("\\x4"), "\\x4");
+        assert_eq!(js_decode("a\\"), "a\\");
+
+        // cssDecode: 1-6 hex digits, whitespace consumption, non-hex, trailing.
+        assert_eq!(css_decode(r#"\41 \42\43"#), "ABC");
+        assert_eq!(css_decode(r#"a\/b"#), "a/b");
+        assert_eq!(css_decode(r#"\000041"#), "A");
+        assert_eq!(css_decode(r#"\1F600"#), "😀");
+        assert_eq!(css_decode(r#"\110000"#), "\u{FFFD}");
+        assert_eq!(css_decode("a\\"), "a\\");
+
+        // base64Decode: standard, whitespace, missing padding, invalid input.
+        assert_eq!(base64_decode("aGVsbG8="), "hello");
+        assert_eq!(base64_decode("aGVs bG8"), "hello");
+        assert_eq!(base64_decode("!!!"), "!!!");
+        assert_eq!(base64_decode("a"), "a");
+        assert_eq!(base64_decode("A=AA"), "A=AA");
+
+        // utf8toUnicode: ASCII unchanged, BMP \uXXXX, astral \UXXXXXXXX.
+        assert_eq!(utf8_to_unicode("abc"), "abc");
+        assert_eq!(utf8_to_unicode("é"), "\\u00e9");
+        assert_eq!(utf8_to_unicode("😀"), "\\U0001f600");
+
+        // escapeSeqDecode: \xHH, \uHHHH, octal, simple escapes, invalid literal.
+        assert_eq!(escape_seq_decode(r#"\x41\u0042\101\n\t\\"#), "ABA\n\t\\");
+        assert_eq!(escape_seq_decode(r#"\q\xZ"#), r#"\q\xZ"#);
+
+        // normalizePath: slashes, dot segments, clamping, query untouched.
+        assert_eq!(normalize_path("/a/b/../c/./d/"), "/a/c/d");
+        assert_eq!(normalize_path("/../../etc/passwd"), "/etc/passwd");
+        assert_eq!(normalize_path(r#"\a\b\c"#), "/a/b/c");
+        assert_eq!(normalize_path("/a//b/?q=../x"), "/a/b?q=../x");
+        assert_eq!(normalize_path("/"), "/");
+        assert_eq!(normalize_path("a/b/../c"), "a/c");
+
+        // Case-insensitive transform names.
+        assert_eq!(transform_from_str("JSDECODE"), Some(Transform::JsDecode));
+        assert_eq!(transform_from_str("cssdecode"), Some(Transform::CssDecode));
+        assert_eq!(
+            transform_from_str("Base64Decode"),
+            Some(Transform::Base64Decode)
+        );
+        assert_eq!(
+            transform_from_str("UTF8TOUNICODE"),
+            Some(Transform::Utf8ToUnicode)
+        );
+        assert_eq!(
+            transform_from_str("escapeseqdecode"),
+            Some(Transform::EscapeSeqDecode)
+        );
+        assert_eq!(
+            transform_from_str("NORMALIZEPATH"),
+            Some(Transform::NormalizePath)
+        );
+    }
+
+    #[test]
+    fn fancy_regex_fallback_supports_lookahead_and_backrefs() {
+        let conf = r#"
+SecRule ARGS "@rx foo(?=bar)" "id:1100,msg:'lookahead'"
+SecRule ARGS "@rx (\w+)=\1" "id:1101,msg:'backref'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 2, "skipped={}", stats.skipped);
+        assert_eq!(stats.skipped, 0);
+        let m = rs.inspect(&get("/?q=foobar", "q=foobar"));
+        assert!(m.iter().any(|x| x.rule_id == 1100));
+        let m = rs.inspect(&get("/?q=foobaz", "q=foobaz"));
+        assert!(!m.iter().any(|x| x.rule_id == 1100));
+        let m = rs.inspect(&get("/?q=a=a", "q=a=a"));
+        assert!(m.iter().any(|x| x.rule_id == 1101));
+        let m = rs.inspect(&get("/?q=a=b", "q=a=b"));
+        assert!(!m.iter().any(|x| x.rule_id == 1101));
+    }
+
+    #[test]
+    fn tx_variables_flow_between_rules() {
+        let conf = r#"
+SecRule ARGS "@contains seed" "id:1110,msg:'seed',setvar:'tx.evil=1'"
+SecRule TX:Evil "@eq 1" "id:1111,msg:'evil set'"
+SecRule TX "@contains 1" "id:1112,msg:'any tx'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 3, "skipped={}", stats.skipped);
+        let m = rs.inspect(&get("/?a=seed", "a=seed"));
+        assert!(m.iter().any(|x| x.rule_id == 1110));
+        let hit = m.iter().find(|x| x.rule_id == 1111).unwrap();
+        assert_eq!(hit.target, "TX:evil");
+        assert!(m.iter().any(|x| x.rule_id == 1112));
+        assert!(rs.inspect(&get("/?a=clean", "a=clean")).is_empty());
+    }
+
+    #[test]
+    fn tx_increment_and_macro_expansion() {
+        let conf = r#"
+SecRule ARGS "@contains seed" "id:1120,msg:'inc1',setvar:'tx.score=+2'"
+SecRule ARGS "@contains seed" "id:1121,msg:'inc2',setvar:'tx.score=+%{tx.error_anomaly_score}'"
+SecRule ARGS "@contains seed" "id:1122,msg:'del',setvar:'!tx.score'"
+SecRule TX:score "@eq 6" "id:1123,msg:'score six'"
+SecRule ARGS "@contains seed" "id:1124,msg:'copy',setvar:'tx.copy=%{tx.score}'"
+SecRule TX:copy "@eq 6" "id:1125,msg:'copied'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 6, "skipped={}", stats.skipped);
+        let m = rs.inspect(&get("/?a=seed", "a=seed"));
+        assert!(m.iter().any(|x| x.rule_id == 1120));
+        assert!(m.iter().any(|x| x.rule_id == 1121));
+        assert!(m.iter().any(|x| x.rule_id == 1123));
+        assert!(m.iter().any(|x| x.rule_id == 1125));
+        assert!(rs.inspect(&get("/?a=clean", "a=clean")).is_empty());
+    }
+
+    #[test]
+    fn anomaly_score_setvar_updates_tx_and_rule_score() {
+        let conf = r#"
+SecRule ARGS "@contains hit" "id:1130,msg:'a',severity:'WARNING',setvar:'tx.anomaly_score=+%{tx.warning_anomaly_score}'"
+SecRule ARGS "@contains hit" "id:1131,msg:'b',severity:'NOTICE',setvar:'tx.anomaly_score=+%{tx.notice_anomaly_score}'"
+SecRule TX:anomaly_score "@eq 5" "id:1132,msg:'total'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 3, "skipped={}", stats.skipped);
+        let m = rs.inspect(&get("/?q=hit", "q=hit"));
+        let by = |id: u32| m.iter().find(|x| x.rule_id == id).unwrap();
+        assert_eq!(by(1130).score, 3);
+        assert_eq!(by(1131).score, 2);
+        assert!(m.iter().any(|x| x.rule_id == 1132));
+    }
+
+    #[test]
+    fn secrule_update_target_by_id_excludes_and_adds() {
+        let conf = r#"
+SecRule ARGS "@contains evil" "id:1200,msg:'arg check'"
+SecRuleUpdateTargetById 1200 "!ARGS:safe"
+SecRule REQUEST_URI "@contains admin" "id:1201,msg:'uri check'"
+SecRuleUpdateTargetById 1201 ARGS:hidden
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 2, "skipped={}", stats.skipped);
+        assert!(rs.inspect(&get("/path", "safe=evil")).is_empty());
+        let m = rs.inspect(&get("/path", "safe=evil&bad=evil"));
+        let hits: Vec<_> = m.iter().filter(|x| x.rule_id == 1200).collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].target, "ARGS");
+        let m = rs.inspect(&get("/path", "hidden=admin"));
+        assert!(m.iter().any(|x| x.rule_id == 1201));
+        assert!(!rs.inspect(&get("/path", "")).iter().any(|x| x.rule_id == 1201));
+    }
+
+    #[test]
+    fn update_target_by_id_applies_across_files() {
+        let dir = temp_dir("upd");
+        fs::write(
+            dir.join("01.conf"),
+            "SecRule ARGS \"@contains evil\" \"id:1210,msg:'x'\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("02.conf"),
+            "SecRuleUpdateTargetById 1210 \"!ARGS:safe\"\n",
+        )
+        .unwrap();
+        let (rs, stats) = RuleSet::load_path(&dir, 1).unwrap();
+        assert_eq!(rs.len(), 1, "skipped={}", stats.skipped);
+        assert!(rs.inspect(&get("/", "safe=evil")).is_empty());
+        assert!(!rs.inspect(&get("/", "bad=evil")).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
