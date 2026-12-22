@@ -1180,7 +1180,7 @@ SecRule ARGS "@contains sevtest" "id:1041,msg:'err',severity:'ERROR'"
 SecRule ARGS "@contains sevtest" "id:1042,msg:'warn',severity:'WARNING'"
 SecRule ARGS "@contains sevtest" "id:1043,msg:'notice',severity:'NOTICE'"
 SecRule ARGS "@contains sevtest" "id:1044,msg:'info',severity:'INFO'"
-SecRule ARGS "@contains sevtest" "id:1045,msg:'default'"
+SecRule ARGS "@contains sevtest" "id:1045"
 SecRule ARGS "@contains sevtest" "id:1046,msg:'setvar crit',severity:'WARNING',setvar:'tx.anomaly_score=+%{tx.critical_anomaly_score}'"
 SecRule ARGS "@contains sevtest" "id:1047,msg:'setvar num',setvar:'tx.anomaly_score=+2'"
 "#;
