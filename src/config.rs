@@ -190,6 +190,7 @@ impl Default for AdminConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct IocConfig {
     pub path: String,
+    pub paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

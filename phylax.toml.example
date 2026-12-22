@@ -55,7 +55,9 @@ enabled = true
 listen = "127.0.0.1:9090"
 
 [ioc]
+# Single file and/or multiple feeds (plain IP/CIDR/domain lists or Suricata ip rules)
 path = ""
+paths = []
 
 [sigma]
 enabled = true

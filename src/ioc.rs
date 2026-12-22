@@ -6,6 +6,7 @@ use std::path::Path;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IocEntry {
     pub technique: Option<String>, // optional MITRE technique from the feed line
+    pub category: Option<String>,  // optional feed category (e.g. Suricata rule msg)
 }
 
 pub struct IocSet {
@@ -23,11 +24,17 @@ impl IocSet {
     /// '#' starts a comment; blank lines ignored; malformed lines skipped silently.
     pub fn load(path: &Path) -> std::io::Result<Self> {
         let mut set = Self::empty();
+        set.extend_from_path(path)?;
+        Ok(set)
+    }
+
+    /// Read another feed file into this set (plain IP/CIDR/domain lines or Suricata ip rules).
+    pub fn extend_from_path(&mut self, path: &Path) -> std::io::Result<()> {
         let text = fs::read_to_string(path)?;
         for line in text.lines() {
-            set.insert_line(line);
+            self.insert_line(line);
         }
-        Ok(set)
+        Ok(())
     }
 
     /// Exact IP match first, then longest-prefix (or any-prefix) CIDR match.
@@ -103,6 +110,18 @@ impl IocSet {
         if line.is_empty() {
             return;
         }
+        if let Some((ip, category)) = parse_suricata_ip_rule(line) {
+            let entry = IocEntry { technique: None, category };
+            match ip {
+                IpAddr::V4(v4) => {
+                    self.v4_exact.insert(u32::from(v4), entry);
+                }
+                IpAddr::V6(v6) => {
+                    self.v6_exact.insert(u128::from(v6), entry);
+                }
+            }
+            return;
+        }
         let mut parts = line.split(',');
         let indicator = parts.next().unwrap_or("").trim();
         let technique = parts
@@ -112,7 +131,7 @@ impl IocSet {
         if indicator.is_empty() {
             return;
         }
-        let entry = IocEntry { technique };
+        let entry = IocEntry { technique, category: None };
 
         if let Some((addr, prefix)) = indicator.split_once('/') {
             let Ok(ip) = addr.trim().parse::<IpAddr>() else {
@@ -163,6 +182,31 @@ impl IocSet {
             }
         }
     }
+}
+
+/// Suricata/Snort ip rule line, e.g.
+/// `drop ip 1.2.3.4 any -> any any (msg:"Threatbase Malicious|Scanner"; sid:50000000; rev:1;)`
+fn parse_suricata_ip_rule(line: &str) -> Option<(IpAddr, Option<String>)> {
+    let mut it = line.split_whitespace();
+    let action = it.next()?;
+    if !matches!(action, "drop" | "alert" | "reject") {
+        return None;
+    }
+    if it.next()? != "ip" {
+        return None;
+    }
+    let ip: IpAddr = it.next()?.parse().ok()?;
+    if !line.contains('(') || !line.contains("msg:") {
+        return None;
+    }
+    let category = line
+        .split("msg:\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .map(|m| m.trim())
+        .map(|m| m.strip_prefix("Threatbase ").or_else(|| m.strip_prefix("Phylax ")).unwrap_or(m).to_string())
+        .filter(|s| !s.is_empty());
+    Some((ip, category))
 }
 
 /// Hostname-ish indicator: optional `*.` wildcard, lowercase, no trailing dot.
@@ -265,4 +309,21 @@ mod tests {
         assert!(s.lookup_domain("phish.example").is_some());
         assert!(s.lookup_domain("notphish.example").is_none());
     }
+    #[test]
+    fn suricata_ip_rules_and_categories() {
+        let mut s = IocSet::empty();
+        s.insert_line("drop ip 1.2.3.4 any -> any any (msg:\"Threatbase Malicious|Scanner\"; sid:50000000; rev:1;)");
+        s.insert_line("alert ip 2001:db8::5 any -> any any (msg:\"Threatbase C2\"; sid:50000001; rev:1;)");
+        s.insert_line("drop ip not-an-ip any -> any any (msg:\"Threatbase Bad\"; sid:1;)");
+        s.insert_line("5.6.7.8");
+        assert_eq!(s.len(), 3);
+        let hit = s.lookup("1.2.3.4".parse().unwrap()).unwrap();
+        assert_eq!(hit.category.as_deref(), Some("Malicious|Scanner"));
+        assert_eq!(hit.technique, None);
+        let hit = s.lookup("2001:db8::5".parse().unwrap()).unwrap();
+        assert_eq!(hit.category.as_deref(), Some("C2"));
+        let hit = s.lookup("5.6.7.8".parse().unwrap()).unwrap();
+        assert_eq!(hit.category, None);
+    }
+
 }

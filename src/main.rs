@@ -470,7 +470,10 @@ fn emit_domain_ioc(shared: &Shared, key: &FlowKey, name: &str, detail: &str) {
         ev.category = "ioc".to_string();
         ev.source_engine = "ioc".to_string();
         ev.signature_id = "ioc.domain".to_string();
-        ev.signature_name = format!("IOC domain match ({}): {}", detail, name);
+        ev.signature_name = match &entry.category {
+            Some(c) => format!("IOC domain match ({}): {} ({})", detail, name, c),
+            None => format!("IOC domain match ({}): {}", detail, name),
+        };
         ev.mitre_technique = entry.technique.clone();
         emit(shared, ev);
         maybe_block(shared, key, Severity::High, "ioc");
@@ -589,7 +592,10 @@ fn check_ioc(shared: &Shared, key: &FlowKey) {
             ev.category = "ioc".to_string();
             ev.source_engine = "ioc".to_string();
             ev.signature_id = format!("ioc.ip.{}", side);
-            ev.signature_name = format!("IOC IP match: {}", ip);
+            ev.signature_name = match &entry.category {
+                Some(c) => format!("IOC IP match: {} ({})", ip, c),
+                None => format!("IOC IP match: {}", ip),
+            };
             ev.mitre_technique = entry.technique.clone();
             emit(shared, ev);
         }
@@ -675,6 +681,33 @@ fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
     }
 }
 
+fn ioc_paths_for(cfg: &Config) -> Vec<String> {
+    let mut paths = Vec::new();
+    if !cfg.ioc.path.is_empty() {
+        paths.push(cfg.ioc.path.clone());
+    }
+    for p in &cfg.ioc.paths {
+        if !p.is_empty() {
+            paths.push(p.clone());
+        }
+    }
+    paths
+}
+
+fn load_iocs(cfg: &Config) -> IocSet {
+    let mut set = IocSet::empty();
+    let paths = ioc_paths_for(cfg);
+    for p in &paths {
+        if let Err(e) = set.extend_from_path(Path::new(p)) {
+            eprintln!("phylax: IOC load {}: {} (skipped)", p, e);
+        }
+    }
+    if !paths.is_empty() {
+        eprintln!("phylax: loaded {} IOC entries from {} feed file(s)", set.len(), paths.len());
+    }
+    set
+}
+
 fn load_engine(cfg: &Config) -> Arc<WebEngine> {
     match WebEngine::from_config(&cfg.web.crs) {
         Ok(e) => {
@@ -739,13 +772,12 @@ fn run_doctor(cfg: &Config, config_path: Option<&Path>) {
         Ok(_) => println!("  nft: present but --version failed"),
         Err(e) => println!("  nft: unavailable ({})", e),
     }
-    if cfg.ioc.path.is_empty() {
+    let ioc_paths = ioc_paths_for(&cfg);
+    if ioc_paths.is_empty() {
         println!("  ioc: none configured");
     } else {
-        match IocSet::load(Path::new(&cfg.ioc.path)) {
-            Ok(s) => println!("  ioc: {} entries from {}", s.len(), cfg.ioc.path),
-            Err(e) => println!("  ioc: ERROR {}", e),
-        }
+        let loaded = load_iocs(&cfg);
+        println!("  ioc: {} entries from {} feed file(s)", loaded.len(), ioc_paths.len());
     }
     match WebEngine::from_config(&cfg.web.crs) {
         Ok(e) => println!("  crs: {} rules, paranoia level {}", e.rule_count(), e.paranoia_level()),
@@ -854,20 +886,7 @@ fn main() {
 
     let engine = load_engine(&cfg);
 
-    let ioc = if cfg.ioc.path.is_empty() {
-        IocSet::empty()
-    } else {
-        match IocSet::load(Path::new(&cfg.ioc.path)) {
-            Ok(s) => {
-                eprintln!("phylax: loaded {} IOC entries from {}", s.len(), cfg.ioc.path);
-                s
-            }
-            Err(e) => {
-                eprintln!("phylax: IOC load {}: {}; continuing without IOC", cfg.ioc.path, e);
-                IocSet::empty()
-            }
-        }
-    };
+    let ioc = load_iocs(&cfg);
 
     let yara = if cfg.yara.enabled {
         match YaraEngine::from_config(&cfg.yara) {
