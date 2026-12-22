@@ -10,15 +10,15 @@ logsource:
 detection:
   query:
     cs-uri-query|contains:
-      - union select
+      - 'union select'
       - "' or '1'='1"
-      - information_schema
-      - sleep(
-      - benchmark(
-      - xp_cmdshell
+      - 'information_schema'
+      - 'sleep('
+      - 'benchmark('
+      - 'xp_cmdshell'
   body:
     request_body|contains:
-      - union select
+      - 'union select'
       - "' or '1'='1"
-      - information_schema
+      - 'information_schema'
   condition: query or body

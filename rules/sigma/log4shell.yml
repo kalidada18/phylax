@@ -9,9 +9,9 @@ logsource:
   category: webserver
 detection:
   uri:
-    cs-uri|contains: ${jndi:
+    cs-uri|contains: '${jndi:'
   ua:
-    cs-User-Agent|contains: ${jndi:
+    cs-User-Agent|contains: '${jndi:'
   body:
-    request_body|contains: ${jndi:
+    request_body|contains: '${jndi:'
   condition: uri or ua or body

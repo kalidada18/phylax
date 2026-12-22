@@ -9,6 +9,6 @@ logsource:
 detection:
   selection:
     sni:
-      - evil.example
-      - c2.example
+      - 'evil.example'
+      - 'c2.example'
   condition: selection

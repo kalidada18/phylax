@@ -9,8 +9,8 @@ logsource:
 detection:
   selection:
     cs-uri-query|contains:
-      - 169.254.169.254
-      - file:///
-      - gopher://
-      - dict://
+      - '169.254.169.254'
+      - 'file:///'
+      - 'gopher://'
+      - 'dict://'
   condition: selection

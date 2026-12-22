@@ -7,8 +7,8 @@ logsource:
 detection:
   selection:
     cs-method:
-      - TRACE
-      - CONNECT
-      - PROPFIND
-      - DEBUG
+      - 'TRACE'
+      - 'CONNECT'
+      - 'PROPFIND'
+      - 'DEBUG'
   condition: selection

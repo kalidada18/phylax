@@ -9,8 +9,8 @@ logsource:
 detection:
   selection:
     cs-uri|contains:
-      - ../
-      - /etc/passwd
-      - php://filter
-      - ..%2f
+      - '../'
+      - '/etc/passwd'
+      - 'php://filter'
+      - '..%2f'
   condition: selection

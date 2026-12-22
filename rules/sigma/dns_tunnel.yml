@@ -1,4 +1,4 @@
-title: DNS query for long high-entropy tunnel label
+title: DNS query for tunnel test domain
 id: phylax-sigma-dns
 status: experimental
 level: medium
@@ -8,5 +8,5 @@ logsource:
   category: webserver
 detection:
   selection:
-    query|endswith: .tunnel.example
+    query|endswith: '.tunnel.example'
   condition: selection

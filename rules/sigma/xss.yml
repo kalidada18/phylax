@@ -9,8 +9,8 @@ logsource:
 detection:
   selection:
     cs-uri|contains:
-      - <script
-      - onerror=
-      - javascript:
-      - document.cookie
+      - '<script'
+      - 'onerror='
+      - 'javascript:'
+      - 'document.cookie'
   condition: selection

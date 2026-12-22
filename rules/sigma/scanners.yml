@@ -10,13 +10,13 @@ logsource:
 detection:
   selection:
     cs-User-Agent|contains:
-      - sqlmap
-      - nikto
-      - nuclei
-      - gobuster
-      - wfuzz
-      - dirbuster
-      - masscan
-      - acunetix
-      - nessus
+      - 'sqlmap'
+      - 'nikto'
+      - 'nuclei'
+      - 'gobuster'
+      - 'wfuzz'
+      - 'dirbuster'
+      - 'masscan'
+      - 'acunetix'
+      - 'nessus'
   condition: selection
