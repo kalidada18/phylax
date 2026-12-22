@@ -1,0 +1,16 @@
+title: SQL error or stack trace leaked in response
+id: phylax-sigma-outbound-sqlerror
+status: experimental
+level: medium
+tags:
+  - attack.t1190
+logsource:
+  category: webserver
+detection:
+  selection:
+    response_body|contains:
+      - 'SQL syntax'
+      - 'SQLSTATE['
+      - 'Stack trace:'
+      - 'Unclosed quotation mark'
+  condition: selection

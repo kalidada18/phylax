@@ -1,0 +1,11 @@
+# Phylax starter threat-intel indicators
+# Format: <ip | cidr | domain | *.domain>[,<MITRE technique>]   # comment
+192.0.2.0/24,T1071
+198.51.100.0/24,T1071
+203.0.113.0/24,T1071
+169.254.169.254,T1552
+evil.example,T1071
+c2.example,T1071
+malware.test,T1105
+phish.test,T1566
+*.bad.example,T1071

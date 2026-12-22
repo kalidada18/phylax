@@ -1,0 +1,16 @@
+title: PHP webshell payload in request body
+id: phylax-sigma-webshell
+status: experimental
+level: high
+tags:
+  - attack.t1505.003
+logsource:
+  category: webserver
+detection:
+  selection:
+    cs-method: POST
+    request_body|contains:
+      - '<?php'
+      - 'eval($_'
+      - 'shell_exec($_'
+  condition: selection

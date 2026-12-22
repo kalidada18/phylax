@@ -1,0 +1,22 @@
+title: Scanner or attack tool User-Agent
+id: phylax-sigma-scanner-ua
+status: experimental
+description: Web request from a known scanner or exploitation tool
+level: high
+tags:
+  - attack.t1595
+logsource:
+  category: webserver
+detection:
+  selection:
+    cs-User-Agent|contains:
+      - sqlmap
+      - nikto
+      - nuclei
+      - gobuster
+      - wfuzz
+      - dirbuster
+      - masscan
+      - acunetix
+      - nessus
+  condition: selection

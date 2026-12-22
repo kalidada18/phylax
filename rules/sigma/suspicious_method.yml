@@ -1,0 +1,14 @@
+title: Uncommon HTTP method
+id: phylax-sigma-method
+status: experimental
+level: medium
+logsource:
+  category: webserver
+detection:
+  selection:
+    cs-method:
+      - TRACE
+      - CONNECT
+      - PROPFIND
+      - DEBUG
+  condition: selection

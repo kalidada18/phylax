@@ -20,6 +20,8 @@ mod yara;
 
 #[cfg(test)]
 mod pipeline_test;
+#[cfg(test)]
+mod pack_test;
 
 use std::collections::HashMap;
 use std::env;
@@ -412,6 +414,11 @@ fn handle_response(shared: &Shared, key: &FlowKey, req: Option<&HttpRequest>, re
             let l = n.to_ascii_lowercase();
             fields.insert(l.clone(), v.clone());
             fields.insert(format!("sc-{}", l), v.clone());
+        }
+        if !resp.body.is_empty() {
+            let body = String::from_utf8_lossy(&resp.body).into_owned();
+            fields.insert("response_body".to_string(), body.clone());
+            fields.insert("sc-body".to_string(), body);
         }
         fields.insert("src_ip".to_string(), key.src.to_string());
         fields.insert("dst_ip".to_string(), key.dst.to_string());

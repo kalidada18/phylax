@@ -1,0 +1,14 @@
+title: XML external entity declaration in request
+id: phylax-sigma-xxe
+status: experimental
+level: high
+tags:
+  - attack.t1190
+logsource:
+  category: webserver
+detection:
+  selection:
+    request_body|contains|all:
+      - '<!DOCTYPE'
+      - 'ENTITY'
+  condition: selection

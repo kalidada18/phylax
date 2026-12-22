@@ -1,0 +1,16 @@
+title: SSRF to cloud metadata or internal scheme
+id: phylax-sigma-ssrf
+status: experimental
+level: high
+tags:
+  - attack.t1090
+logsource:
+  category: webserver
+detection:
+  selection:
+    cs-uri-query|contains:
+      - 169.254.169.254
+      - file:///
+      - gopher://
+      - dict://
+  condition: selection

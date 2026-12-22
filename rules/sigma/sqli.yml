@@ -1,0 +1,24 @@
+title: SQL injection in request
+id: phylax-sigma-sqli
+status: experimental
+description: SQL injection pattern in query string or request body
+level: critical
+tags:
+  - attack.t1190
+logsource:
+  category: webserver
+detection:
+  query:
+    cs-uri-query|contains:
+      - union select
+      - "' or '1'='1"
+      - information_schema
+      - sleep(
+      - benchmark(
+      - xp_cmdshell
+  body:
+    request_body|contains:
+      - union select
+      - "' or '1'='1"
+      - information_schema
+  condition: query or body

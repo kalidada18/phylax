@@ -1,0 +1,17 @@
+title: OS command injection in request
+id: phylax-sigma-cmdi
+status: experimental
+level: high
+tags:
+  - attack.t1059
+logsource:
+  category: webserver
+detection:
+  selection:
+    cs-uri-query|contains:
+      - ';cat '
+      - '|id'
+      - '$(whoami)'
+      - '/bin/sh'
+      - 'cmd.exe'
+  condition: selection
