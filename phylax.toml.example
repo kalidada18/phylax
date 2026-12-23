@@ -22,8 +22,12 @@ enabled = true
 paranoia_level = 1
 inbound_threshold = 5
 outbound_threshold = 4
-rule_pack = ""
-shadow_pack = ""
+# OWASP Core Rule Set 4.33.0-dev, vendored in the repository.
+# Paths are resolved against the working directory; use absolute paths
+# (e.g. /etc/phylax/crs) when the sensor runs under systemd.
+rule_pack = "rules/crs"
+# Phylax's own WAF pack, evaluated in shadow mode (never blocks).
+shadow_pack = "rules/phylax"
 mode = "scoring"
 per_rule_rate_limit_per_min = 100
 
@@ -35,6 +39,9 @@ block_ttl_high_s = 3600
 max_block_ttl_s = 86400
 max_active_blocks = 10000
 never_block_cidrs = []
+# Allow behavioral detections (beaconing, exfiltration, fan-out) to block.
+# Off by default: behavioral signals need a warmed-up baseline first.
+block_on_behavior = false
 
 [anomaly]
 enabled = true
@@ -43,6 +50,54 @@ max_entries = 50000
 warmup_hours = 24
 alert_consecutive_windows = 3
 web_scan_detector = true
+
+# Behavioral NDR layer: entity profiles, beaconing, rarity, exfiltration, DGA.
+[behavior]
+enabled = true
+max_entities = 50000
+max_pairs = 100000
+max_peers_per_entity = 512
+max_services_per_entity = 1024
+max_ja3_per_entity = 64
+max_ja3_fingerprints = 4096
+max_servers_per_ja3 = 512
+# Recon fan-out and rarity rate-limit window.
+fanout_window_s = 60
+# Distinct destinations inside the window that indicate recon.
+fanout_min_peers = 25
+# Prior peers/services required before a new destination or service is notable.
+rarity_min_peers = 20
+rarity_min_services = 50
+rarity_alerts_per_window = 3
+# Beaconing detection.
+beacon_min_conns = 8
+beacon_min_intervals = 6
+beacon_max_cv = 0.2
+beacon_min_interval_ms = 5000
+beacon_max_interval_ms = 86400000
+# Egress exfiltration detection.
+exfil_min_samples = 20
+exfil_z_threshold = 4.0
+exfil_min_bytes = 1048576
+# DGA detection.
+dga_min_label_len = 12
+dga_entropy_threshold = 3.5
+dga_min_digit_ratio = 0.3
+dga_min_consonant_ratio = 0.7
+# TLS fingerprint fan-out.
+ja3_fanout_min_servers = 20
+# Per-host risk score.
+risk_decay_per_min = 0.05
+risk_alert_threshold = 60.0
+
+# Cross-engine incident correlation (multi-signal, kill chain, fan-out attack).
+[correlation]
+enabled = true
+window_s = 60
+min_engines = 2
+min_tactics = 3
+min_distinct_sources = 5
+max_entries = 50000
 
 [yara]
 enabled = true

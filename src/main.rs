@@ -1,5 +1,6 @@
 mod admin;
 mod anomaly;
+mod behavior;
 mod body;
 mod capture;
 mod config;
@@ -38,9 +39,10 @@ use std::time::{Duration, Instant};
 
 use admin::Counters;
 use anomaly::{AnomalyEngine, AnomalyHit};
+use behavior::{BehaviorEngine, BehaviorHit};
 use capture::open_capture;
 use config::Config;
-use correlate::{community_id, flow_id, Correlator};
+use correlate::{community_id, flow_id, Correlator, IncidentHit};
 use dns::{parse_dns, qtype_name, DnsEvent};
 use engine::WebEngine;
 use event::{now_ms, Event, EventSink, Severity, ThresholdRule, ThresholdTrack};
@@ -63,6 +65,22 @@ struct FlowStats {
     first_seen_ms: u64,
     first: Instant,
     last: Instant,
+    /// True when key.src opened the connection (TCP SYN without ACK).
+    initiator: bool,
+}
+
+/// Outcome of a single packet's flow-table update.
+struct FlowUpdate {
+    is_new: bool,
+    /// Set only for a newly created entry: the side that opened the connection.
+    initiator: bool,
+    evicted: Option<(FlowKey, FlowStats)>,
+}
+
+/// True when the packet is the one that opened the connection: a SYN without
+/// ACK. Response direction packets (SYN+ACK) are therefore not initiators.
+fn opens_connection(pkt: &PacketInfo<'_>) -> bool {
+    pkt.key.proto != 6 || ((pkt.tcp_flags & 0x02) != 0 && (pkt.tcp_flags & 0x10) == 0)
 }
 
 struct FlowTable {
@@ -76,14 +94,15 @@ impl FlowTable {
         FlowTable { flows: HashMap::new(), max_flows, idle }
     }
 
-    /// Returns (is_new_flow, evicted_due_to_cap).
-    fn record(&mut self, pkt: &PacketInfo<'_>) -> (bool, Option<(FlowKey, FlowStats)>) {
+    /// Records the packet and reports whether a new entry was created, whether
+    /// that entry opened the connection, and any entry evicted by the cap.
+    fn record(&mut self, pkt: &PacketInfo<'_>) -> FlowUpdate {
         let now = Instant::now();
         if let Some(f) = self.flows.get_mut(&pkt.key) {
             f.packets += 1;
             f.bytes += pkt.len as u64;
             f.last = now;
-            return (false, None);
+            return FlowUpdate { is_new: false, initiator: false, evicted: None };
         }
         let evicted = if self.flows.len() >= self.max_flows {
             // ponytail: O(n) evict-oldest only when the cap is hit; clock/LRU if this shows up in a profile
@@ -92,11 +111,19 @@ impl FlowTable {
         } else {
             None
         };
+        let initiator = opens_connection(pkt);
         self.flows.insert(
             pkt.key,
-            FlowStats { packets: 1, bytes: pkt.len as u64, first_seen_ms: now_ms(), first: now, last: now },
+            FlowStats {
+                packets: 1,
+                bytes: pkt.len as u64,
+                first_seen_ms: now_ms(),
+                first: now,
+                last: now,
+                initiator,
+            },
         );
-        (true, evicted)
+        FlowUpdate { is_new: true, initiator, evicted }
     }
 
     fn evict_expired(&mut self) -> Vec<(FlowKey, FlowStats)> {
@@ -144,6 +171,7 @@ struct Shared {
     engine: RwLock<Arc<WebEngine>>,
     ioc: RwLock<Arc<IocSet>>,
     anomaly: Mutex<AnomalyEngine>,
+    behavior: Mutex<BehaviorEngine>,
     sigma: Mutex<Option<SigmaEngine>>,
     yara: Mutex<Option<YaraEngine>>,
     counters: Arc<Counters>,
@@ -213,6 +241,18 @@ fn emit_anomaly(shared: &Shared, key: &FlowKey, req: Option<&HttpRequest>, hit: 
     }
     ev.signature_id = hit.signature_id.to_string();
     ev.signature_name = hit.signature_name;
+    emit(shared, ev);
+}
+
+fn emit_behavior(shared: &Shared, key: &FlowKey, hit: BehaviorHit) {
+    shared.counters.inc_behavior_hits();
+    let mut ev = base_event(key);
+    ev.severity = hit.severity;
+    ev.category = "behavior".to_string();
+    ev.source_engine = "behavior".to_string();
+    ev.signature_id = hit.signature_id.to_string();
+    ev.signature_name = hit.signature_name;
+    ev.mitre_technique = hit.mitre_technique.map(|t| t.to_string());
     emit(shared, ev);
 }
 
@@ -424,8 +464,29 @@ fn handle_response(shared: &Shared, key: &FlowKey, req: Option<&HttpRequest>, re
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Human-readable summary of a correlated incident.
+fn incident_name(hit: &IncidentHit) -> String {
+    match hit.kind {
+        correlate::INCIDENT_KILL_CHAIN => format!(
+            "Kill-chain incident: {} (engines {}, score {})",
+            hit.tactics.join(" -> "),
+            hit.engines.join("+"),
+            hit.score
+        ),
+        correlate::INCIDENT_FANOUT_ATTACK => format!(
+            "Multi-source attack on {}: {} distinct sources in window (score {})",
+            hit.entity, hit.sources, hit.score
+        ),
+        _ => format!(
+            "Correlated incident: engines {} (score {}, tactics {})",
+            hit.engines.join("+"),
+            hit.score,
+            hit.tactics.join("+")
+        ),
+    }
+}
+
+fn json_escape(s: &str) -> String {    let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -513,6 +574,16 @@ fn handle_dns(shared: &Shared, key: &FlowKey, ev: &DnsEvent) {
     if let Some(hit) = hit {
         emit_anomaly(shared, key, None, hit);
     }
+
+    if !ev.is_response {
+        let hits = {
+            let mut b = shared.behavior.lock().unwrap();
+            b.on_dns(key.src, &ev.qname)
+        };
+        for hit in hits {
+            emit_behavior(shared, key, hit);
+        }
+    }
 }
 
 fn handle_tls(shared: &Shared, key: &FlowKey, hs: TlsHandshake) {
@@ -536,6 +607,16 @@ fn handle_tls(shared: &Shared, key: &FlowKey, hs: TlsHandshake) {
 
     if let Some(sni) = &info.sni {
         emit_domain_ioc(shared, key, sni, "sni");
+    }
+
+    {
+        let hits = {
+            let mut b = shared.behavior.lock().unwrap();
+            b.on_tls(key.src, key.dst, info.sni.as_deref(), info.ja3.as_deref())
+        };
+        for hit in hits {
+            emit_behavior(shared, key, hit);
+        }
     }
 
     if let Some(s) = shared.sigma.lock().unwrap().as_mut() {
@@ -601,6 +682,15 @@ fn finish_flow(shared: &Shared, key: FlowKey, f: FlowStats) {
     if let Some(hit) = hit {
         emit_anomaly(shared, &key, None, hit);
     }
+    if key.proto == 6 {
+        let hits = {
+            let mut b = shared.behavior.lock().unwrap();
+            b.on_flow_bytes(key.src, key.dst, f.bytes)
+        };
+        for hit in hits {
+            emit_behavior(shared, &key, hit);
+        }
+    }
 }
 
 fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
@@ -622,13 +712,24 @@ fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
         if n > 0 {
             shared.counters.inc_packets();
             if let Some(pkt) = parse_frame(&buf[..n as usize]) {
-                let (is_new, evicted) = table.record(&pkt);
-                if let Some((k, f)) = evicted {
+                let update = table.record(&pkt);
+                if let Some((k, f)) = update.evicted {
                     finish_flow(&shared, k, f);
                 }
-                if is_new {
+                if update.is_new {
                     shared.counters.inc_flows(1);
                     check_ioc(&shared, &pkt.key);
+                    // Connection-level behavioral signals need the initiating
+                    // side of a TCP conversation, not the response direction.
+                    if update.initiator && pkt.key.proto == 6 {
+                        let hits = {
+                            let mut b = shared.behavior.lock().unwrap();
+                            b.on_connection(pkt.key.src, pkt.key.dst, pkt.key.dport)
+                        };
+                        for hit in hits {
+                            emit_behavior(&shared, &pkt.key, hit);
+                        }
+                    }
                 }
                 if pkt.key.proto == 17
                     && !pkt.payload.is_empty()
@@ -766,9 +867,40 @@ fn run_doctor(cfg: &Config, config_path: Option<&Path>) {
         println!("  ioc: {} entries from {} feed file(s)", loaded.len(), ioc_paths.len());
     }
     match WebEngine::from_config(&cfg.web.crs) {
-        Ok(e) => println!("  crs: {} rules, paranoia level {}", e.rule_count(), e.paranoia_level()),
+        Ok(e) => {
+            let s = e.load_stats();
+            println!(
+                "  crs: {} rules ({} sec actions, {} skipped), paranoia level {}",
+                e.rule_count(),
+                s.actions,
+                s.skipped,
+                e.paranoia_level()
+            );
+            if let Some(ss) = e.shadow_load_stats() {
+                println!(
+                    "  shadow pack: {} rules ({} skipped)",
+                    e.shadow_rule_count(),
+                    ss.skipped
+                );
+            }
+        }
         Err(e) => println!("  crs: ERROR {}", e),
     }
+    println!(
+        "  behavior: {} (max entities {}, fanout window {}s, beacon cv {})",
+        if cfg.behavior.enabled { "enabled" } else { "disabled" },
+        cfg.behavior.max_entities,
+        cfg.behavior.fanout_window_s,
+        cfg.behavior.beacon_max_cv
+    );
+    println!(
+        "  correlation: {} (window {}s, min engines {}, min tactics {}, min sources {})",
+        if cfg.correlation.enabled { "enabled" } else { "disabled" },
+        cfg.correlation.window_s,
+        cfg.correlation.min_engines,
+        cfg.correlation.min_tactics,
+        cfg.correlation.min_distinct_sources
+    );
     if cfg.sigma.enabled {
         match SigmaEngine::from_config(&cfg.sigma) {
             Ok(s) => println!("  sigma: {} rules from {}", s.rule_count(), cfg.sigma.rules_dir),
@@ -806,6 +938,13 @@ impl Router {
             self.shared.counters.set_active_blocks(resp.active_blocks() as u64);
         }
         self.correlator.evict_idle();
+        {
+            let behavior = self.shared.behavior.lock().unwrap();
+            self.shared
+                .counters
+                .set_behavior_entities(behavior.entity_count() as u64);
+            self.shared.counters.set_behavior_pairs(behavior.pair_count() as u64);
+        }
     }
 
     fn route(&mut self, ev: Event) {
@@ -820,27 +959,18 @@ impl Router {
         let severity = ev.severity;
         let method = ev.http_method.clone();
         let uri = ev.http_uri.clone();
+        let tactic = correlate::tactic_for(&category, &ev.signature_id);
 
-        if let Some(hit) = self
-            .correlator
-            .observe(ev.src, &ev.source_engine, &ev.category, ev.severity)
-        {
-            let mut inc = base_event(&key);
-            inc.severity = Severity::High;
-            inc.category = "incident".to_string();
-            inc.source_engine = "correlator".to_string();
-            inc.http_method = method;
-            inc.http_uri = uri;
-            inc.signature_id = "incident.multi_signal".to_string();
-            inc.signature_name = format!(
-                "Correlated incident: engines {} (score {})",
-                hit.engines.join("+"),
-                hit.score
-            );
-            self.shared.counters.inc_incidents();
-            if self.sink.emit(inc) {
-                self.shared.counters.inc_events_emitted();
-            }
+        let incidents = self.correlator.observe(
+            ev.src,
+            ev.dst,
+            &ev.source_engine,
+            &category,
+            severity,
+            tactic,
+        );
+        for hit in incidents {
+            self.emit_incident(&key, &hit, &ev.src, &method, &uri);
         }
 
         let printed = self.sink.emit(ev);
@@ -850,13 +980,42 @@ impl Router {
             self.shared.counters.inc_events_deduped();
             return;
         }
-        if matches!(category.as_str(), "web_attack" | "ioc" | "sigma") {
+        let blockable = matches!(category.as_str(), "web_attack" | "ioc" | "sigma")
+            || (category == "behavior" && self.shared.cfg.response.block_on_behavior);
+        if blockable {
             if let Some(resp) = &mut self.response {
                 if resp.on_event(&key, severity, &category, &mut self.sink) {
                     self.shared.counters.inc_blocks();
                 }
                 self.shared.counters.set_active_blocks(resp.active_blocks() as u64);
             }
+        }
+    }
+
+    fn emit_incident(
+        &mut self,
+        key: &FlowKey,
+        hit: &IncidentHit,
+        other: &std::net::IpAddr,
+        method: &Option<String>,
+        uri: &Option<String>,
+    ) {
+        let mut inc = base_event(key);
+        inc.severity = Severity::High;
+        inc.category = "incident".to_string();
+        inc.source_engine = "correlator".to_string();
+        inc.http_method = method.clone();
+        inc.http_uri = uri.clone();
+        inc.signature_id = hit.kind.to_string();
+        inc.signature_name = incident_name(hit);
+        // The incident is anchored on the entity the correlation axis observed.
+        inc.src = hit.entity;
+        if hit.kind == correlate::INCIDENT_FANOUT_ATTACK {
+            inc.dst = *other;
+        }
+        self.shared.counters.inc_incidents();
+        if self.sink.emit(inc) {
+            self.shared.counters.inc_events_emitted();
         }
     }
 
@@ -1042,6 +1201,7 @@ fn main() {
         engine: RwLock::new(engine),
         ioc: RwLock::new(Arc::new(ioc)),
         anomaly: Mutex::new(AnomalyEngine::new(&cfg.anomaly)),
+        behavior: Mutex::new(BehaviorEngine::new(&cfg.behavior)),
         sigma: Mutex::new(load_sigma_engine(&cfg)),
         yara: Mutex::new(yara),
         counters: counters.clone(),
@@ -1059,7 +1219,7 @@ fn main() {
         shared: shared.clone(),
         sink: build_sink(&cfg),
         response,
-        correlator: Correlator::new(50_000),
+        correlator: Correlator::new(cfg.correlation.clone()),
         rx,
     };
     thread::spawn(move || router.run());
@@ -1131,6 +1291,10 @@ fn main() {
             let mut a = shared.anomaly.lock().unwrap();
             a.evict_idle();
         }
+        {
+            let mut b = shared.behavior.lock().unwrap();
+            b.evict_idle();
+        }
         if let Some(learn_map) = &shared.learn {
             if last_learn.elapsed() >= Duration::from_secs(10) {
                 let map = learn_map.lock().unwrap();
@@ -1168,18 +1332,18 @@ mod tests {
     #[test]
     fn flow_table_aggregates_and_caps() {
         let mut t = FlowTable::new(1, Duration::from_secs(300));
-        let (new, evicted) = t.record(&pkt(80));
-        assert!(new);
-        assert!(evicted.is_none());
-        let (new, _) = t.record(&pkt(80));
-        assert!(!new);
+        let u = t.record(&pkt(80));
+        assert!(u.is_new);
+        assert!(u.evicted.is_none());
+        let u = t.record(&pkt(80));
+        assert!(!u.is_new);
         let f = t.flows.get(&key(80)).unwrap();
         assert_eq!((f.packets, f.bytes), (2, 80));
         assert!(flow_json(&key(80), f).contains("\"packets\":2"));
 
-        let (new, evicted) = t.record(&pkt(443));
-        assert!(new);
-        assert!(evicted.is_some());
+        let u = t.record(&pkt(443));
+        assert!(u.is_new);
+        assert!(u.evicted.is_some());
         assert_eq!(t.len(), 1);
         assert!(t.flows.contains_key(&key(443)));
     }

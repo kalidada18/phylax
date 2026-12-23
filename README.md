@@ -28,15 +28,16 @@ out of memory, and every drop, suppression, refusal and block is counted or audi
                │
         TCP reassembly  ──►  HTTP/1 · TLS handshake · HTTP/2 (h2c)
                │                    │
-               │                    ├─► web engine      CRS-subset .conf packs + transforms
+               │                    ├─► web engine      OWASP CRS 4.x packs + transforms
                │                    ├─► Sigma           YAML rules + correlation windows
                │                    ├─► IOC             IP/CIDR/domain feeds + Suricata ip rules
                │                    ├─► YARA            payload signatures (request + response)
-               │                    └─► anomaly         scanner/fuzzer, DNS tunnel, flow EWMA
+               │                    ├─► anomaly         scanner/fuzzer, DNS tunnel, flow EWMA
+               │                    └─► behavior        entity profiles, beaconing, rarity, exfil
                │
                ▼
         bounded event channel ──► event router
-                                   ├─► correlator (multi-engine incident scoring)
+                                   ├─► correlator (multi-engine, kill-chain, fan-out incidents)
                                    ├─► thresholds (Suricata-style per-signature limits)
                                    ├─► dedupe + fast.log + eve-style JSONL + syslog
                                    └─► response ──► nftables block (safety rails + audit)
@@ -46,21 +47,30 @@ out of memory, and every drop, suppression, refusal and block is counted or audi
 
 | Layer | Coverage |
 |---|---|
-| **Web engine** | SQLi, XSS, traversal/LFI/RFI, command injection, Shellshock, Log4Shell/JNDI, SSTI, OGNL/Spring, deserialization, XXE, SSRF, CRLF injection, JWT `alg=none`, webshell uploads, scanner UAs, CVE endpoint probes, outbound leaks (SQL errors, private keys, AWS keys, passwd files). CRS-subset `.conf` loader: chains, TX vars, transforms (`urlDecode`, `jsDecode`, `cssDecode`, `base64Decode`, `normalizePath`, …), PCRE fallback, paranoia levels, `SecRuleUpdateTargetById`, shadow packs. |
+| **Web engine** | SQLi, XSS, traversal/LFI/RFI, command injection, Shellshock, Log4Shell/JNDI, SSTI, OGNL/Spring, deserialization, XXE, SSRF, CRLF injection, JWT `alg=none`, webshell uploads, scanner UAs, CVE endpoint probes, outbound leaks (SQL errors, private keys, AWS keys, passwd files). Full **OWASP Core Rule Set 4.33.0-dev** (vendored in `rules/crs/`) plus Phylax's own pack in `rules/phylax/`: chains, TX vars, `capture` → `TX:0..9`, `MATCHED_VAR(S)` narrowing, `TX:/regex/` selectors, transforms (`urlDecode`, `jsDecode`, `cssDecode`, `base64Decode`, `normalizePath`, …), PCRE fallback, paranoia levels 1–4, `SecRuleUpdateTargetById`, shadow packs. |
 | **Content pipeline** | Bounded gzip/deflate/brotli decompression (ratio + size caps), chunked transfer decoding, JSON/XML/multipart/form/cookie field extraction, HTTP response parsing + request↔response pairing, outbound CRS phases. |
 | **Protocols** | TLS ClientHello/ServerHello metadata (SNI, ALPN, JA3/JA3S), DNS query/response parsing, cleartext HTTP/2 (HPACK) decoded into regular HTTP requests. |
 | **Sigma** | YAML rules with selections, modifiers (`contains`, `startswith`, `endswith`, `re`, `all`), boolean conditions and quantifiers; **correlation rules** (`event_count` / `value_count`, group-by, sliding timespan); MITRE tags; per-rule rate limits; live reload. |
 | **Threat intel** | IP, CIDR, domain suffix and wildcard indicators with MITRE technique tags; **Suricata `drop ip … msg:"…"` rule feeds**; large EDL support (150k+ entries, multi-feed config); matched on flow IPs, TLS SNI and DNS names. |
 | **Payloads** | YARA via `yara-x` (webshell, Log4Shell, SQLi, XXE, reverse shell, deserialization, executable uploads); escalation-only / flow-end / all-HTTP modes; request and response bodies. |
-| **Behavior** | Per-source scanner/fuzzer detection (rate, distinct URIs, entropy, 404/403 ratio), DNS tunneling heuristic, sampled flow-size anomalies with warm-up. |
+| **Anomaly** | Per-source scanner/fuzzer detection (rate, distinct URIs, entropy, 404/403 ratio), DNS tunneling heuristic, sampled flow-size anomalies with warm-up. |
+| **Behavioral NDR** | Per-host entity profiles built from traffic Phylax already sees: **beaconing** (low-jitter periodic connections), **first-seen destination/service** (rarity), **recon fan-out** (many destinations in a window), **exfiltration** (egress z-score vs. the host's own baseline), **DGA** (entropy/digit/consonant heuristics on DNS labels), **JA3 rarity and JA3 fan-out**, and a decayed **per-host risk score** that raises an elevated-risk event when it crosses the threshold. |
+
 
 ## Correlation & incident scoring
 
 Lines that fire independently are not the whole story:
 
-- **Incident scoring** — when two or more engines (CRS, Sigma, IOC, YARA, anomaly, protocol)
-  hit the same source within 60 seconds, Phylax emits one `incident.multi_signal` event with
-  the engines and score.
+- **Incident scoring** — when two or more engines (CRS, Sigma, IOC, YARA, anomaly, behavior,
+  protocol) hit the same source within 60 seconds, Phylax emits one `incident.multi_signal` event
+  with the engines and score.
+- **Kill-chain incidents** — detections are mapped to ATT&CK tactics (initial access, discovery,
+  command and control, lateral movement, exfiltration). When one source spans
+  `correlation.min_tactics` distinct tactics in a window, Phylax emits `incident.kill_chain`:
+  the "scan → beacon → exfiltrate" story in one alert instead of three unrelated lines.
+- **Fan-out incidents** — on the destination axis, Phylax counts distinct sources hitting one
+  host. When `correlation.min_distinct_sources` sources hit the same destination in a window,
+  it emits `incident.fanout_attack` (a distributed scan or a botnet converging on one target).
 - **Sigma correlation windows** — e.g. *5 scanner requests from one source per minute* or
   *3 SQLi attempts per minute*, bounded by `sigma.max_state_entries`.
 - **Suricata-style thresholds** — per-signature `limit` / `seconds` tracking `by_src`,
@@ -105,17 +115,48 @@ traffic before enforcement.
 
 ```
 rules/
-  crs/phylax-web.conf      # web attack + outbound rules (CRS-subset syntax)
-  sigma/*.yml              # Sigma rules + correlation rules
-  yara/web.yar             # YARA payload signatures
-  ioc.txt                  # starter indicators (IP / CIDR / domain + technique)
-  phylax.rules             # Suricata ip rule feed
-  phylax-ips.txt           # plain IP list
+  crs/                       # vendored OWASP Core Rule Set 4.33.0-dev (Apache-2.0)
+  phylax/phylax-web.conf     # Phylax's own web rules (shadow pack by default)
+  sigma/*.yml                # Sigma rules + correlation rules
+  yara/web.yar               # YARA payload signatures
+  ioc.txt                    # starter indicators (IP / CIDR / domain + technique)
+  phylax.rules               # Suricata ip rule feed
+  phylax-ips.txt             # plain IP list
 ```
 
-Point `[web.crs] rule_pack`, `[sigma] rules_dir`, `[yara] rules_dir` and `[ioc] path` /
-`paths` at your packs. Missing `rule_pack` falls back to the built-in starter rules. Invalid
+Point `[web.crs] rule_pack` at the CRS directory, `[web.crs] shadow_pack` at
+`rules/phylax`, `[sigma] rules_dir`, `[yara] rules_dir` and `[ioc] path` / `paths` at your
+packs. Missing `rule_pack` falls back to the built-in starter rules. Invalid
 rules are logged and skipped, never fatal; `phylax doctor` reports what loaded.
+
+### CRS loader
+
+The loader implements the ModSecurity v3 subset the CRS needs: `SecRule` / `SecAction` /
+`SecMarker`, chained rules, `tx.*` variables and `setvar` (including `+%{tx.x}`), the
+`capture` action (`TX:0..TX:9`), `MATCHED_VAR(S)` / `MATCHED_VAR_NAME(S)` chain narrowing,
+`TX:/^prefix_/` name selectors, `%{matched_var}`-style macro expansion, `SecRuleUpdateTargetById`,
+the CRS anomaly-scoring model (per-PL scores aggregated by rule 949/959 and compared against
+`tx.inbound_anomaly_score_threshold`), and paranoia-level 1–4 gating via `tag:'paranoia-level/N'`.
+
+Known gaps — rules that use them are skipped with a warning at load time:
+
+| Not supported | Effect |
+|---|---|
+| `UNIQUE_ID`, `REMOTE_ADDR`, `REMOTE_HOST`, `REMOTE_PORT`, `MULTIPART_PART_HEADERS` | Rules keyed on connection identity or multipart part headers are skipped. |
+| `skipAfter` / `SecMarker` jumps | Accepted and ignored. PL gating is done at load time instead, so `skipAfter` is not needed; the only CRS use (`END-SAMPLING`) is inert because `tx.sampling_rnd100` never exists. |
+| `initcol`, `ctl:forceRequestBodyVariable`, `ctl:auditLogParts` | Accepted and ignored; request-body variables are always populated. |
+| `setenv`, `xmlns:*`, `multipart` collections | Accepted and ignored. |
+
+Fidelity notes — behaviour that differs from ModSecurity but stays safe:
+
+| Area | Behaviour |
+|---|---|
+| `@within` policy lists | The CRS compares pipe-delimited lists that live in `tx.*` (allowed methods, content types, HTTP versions). The list is expanded at match time, so `GET` matches `\|GET\|` but not `GETX`. |
+| `REQUEST_FILENAME` / `REQUEST_BASENAME` | ModSecurity semantics: the filename is the URI path (`/dir/index.php`), the basename the last segment with extension (`index.php`). Restricted-path and restricted-extension rules rely on this. |
+| Empty header values | A header with an empty value produces no variable, so the "empty header" rules (920290, 920310, 920311, 920330) stay silent instead of firing. |
+| Non-`tx` macros | `%{request_headers.host}` and friends cannot be resolved, so rule 943100 (session fixation) stays silent. `%{tx.*}`, `%{MATCHED_VAR*}` and the anomaly-score constants resolve. |
+| Outbound phase | Phases 3/4 run against the request plus the response and reuse the phase-1 transaction state (thresholds, paranoia levels) through a seeded pass, so `tx.outbound_anomaly_score_threshold` is set. |
+
 
 ## Respond
 
@@ -127,6 +168,10 @@ Qualifying `web_attack` / `ioc` / `sigma` events can block the source IP in nfta
 - every block, expiry and unblock is logged as an event with reason;
 - `response.dry_run = true` prints the nftables commands instead of running them.
 
+Behavioral detections (beaconing, exfiltration, fan-out) are reported but **not** blocked
+unless `response.block_on_behavior = true` — they need a warmed-up baseline before they are
+trustworthy enough to enforce on.
+
 ## Operate
 
 - **Config**: TOML, unknown keys rejected. Start from [`phylax.toml.example`](phylax.toml.example).
@@ -134,7 +179,11 @@ Qualifying `web_attack` / `ioc` / `sigma` events can block the source IP in nfta
 - **systemd**: hardened unit in [`packaging/phylax.service`](packaging/phylax.service).
 - **Tests**: `cargo test` (add `--no-default-features` to skip `yara-x`).
 
-See [`design.md`](design.md) for the full architecture, threat model, resource bounds and roadmap.
+Prometheus metrics include `phylax_crs_hits_total`, `phylax_sigma_hits_total`,
+`phylax_ioc_hits_total`, `phylax_yara_hits_total`, `phylax_anomaly_hits_total`,
+`phylax_behavior_hits_total`, `phylax_incidents_total`, `phylax_blocks_total`,
+`phylax_blocks_refused_total`, `phylax_behavior_entities`, `phylax_behavior_pairs`,
+`phylax_ioc_entries`, `phylax_active_blocks`, `phylax_stored_flows` and `phylax_event_drops_total`.
 
 ## Not yet
 
@@ -143,4 +192,10 @@ rule-pack signing, STIX/MISP feed sync.
 
 ## License
 
-[LICENSE](LICENSE)
+Phylax is licensed under the terms in [LICENSE](LICENSE).
+
+The vendored OWASP Core Rule Set in `rules/crs/` is **not** covered by that license: it is
+Copyright the OWASP Foundation and licensed under **Apache-2.0** (see
+[`rules/crs/LICENSE`](rules/crs/LICENSE)). Keep that file and the attribution in
+`rules/crs/000-crs-setup.conf` (`SecComponentSignature "OWASP_CRS/4.33.0-dev"`) when you
+redistribute the pack.

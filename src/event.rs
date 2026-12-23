@@ -491,6 +491,7 @@ fn classification(category: &str) -> &'static str {
         "ioc" => "Threat Intel Match",
         "payload" => "Payload Signature",
         "anomaly" => "Behavioral Anomaly",
+        "behavior" => "Network Behavioral Detection",
         "response" => "Response Action",
         _ => "Misc Activity",
     }

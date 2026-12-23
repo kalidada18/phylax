@@ -5,11 +5,13 @@
 //! @pm/@detectSQLi/@detectXSS/@unconditionalMatch, transforms, chains, PL
 //! tags, setvars (tx.* runtime vars), and chains. Phases 1/2 run inbound
 //! (`inspect`), phases 3/4 run outbound (`inspect_outbound`); phase 5 is
-//! ignored. Captures/collections beyond the listed targets are unsupported
-//! and their rules are skipped with a warning.
+//! ignored. The outbound pass is seeded with the phase 1 initialization rules
+//! so both phases share one transaction state. Captures/collections beyond the
+//! listed targets are unsupported and their rules are skipped with a warning.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use regex::{Regex, RegexBuilder};
@@ -39,6 +41,8 @@ const LDAP_PATTERN: &str = r#"\)\s*\(\s*(?:[\w-]+\s*=|[*&|!(])|\*\)\(|\[@[\w-]+\
 pub struct LoadStats {
     pub loaded: usize,
     pub skipped: usize,
+    /// `SecAction` directives (TX initialization / bookkeeping).
+    pub actions: usize,
 }
 
 pub struct RuleSet {
@@ -53,12 +57,24 @@ pub struct Rule {
     phase: u8,
     conds: Vec<RuleCond>,
     setvars: Vec<SetVar>,
+    /// `nolog`: internal bookkeeping rule, must not produce an event.
+    nolog: bool,
+    /// `SecAction`: always applies its setvars, never matches on its own.
+    always: bool,
+    /// Phase 1 bookkeeping rule that only seeds transaction variables. The
+    /// response phase replays these so the outbound rules see the same
+    /// transaction state ModSecurity would have.
+    init: bool,
+    /// `ctl:ruleRemoveById`: rule ids disabled once this rule matches.
+    remove_ids: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
 enum SetVar {
     Set { name: String, value: String },
     Add { name: String, delta: i64 },
+    /// `tx.a=+%{tx.b}`: add the numeric value of another TX variable.
+    AddRef { name: String, ref_name: String, sign: i64 },
 }
 
 pub struct RuleCond {
@@ -68,38 +84,121 @@ pub struct RuleCond {
     transforms: Vec<Transform>,
     // Builtin rules preserve the old engine's `raw_lower || normalized` check.
     match_raw_lower: bool,
+    /// All variables use `&VAR` (occurrence-count) semantics.
+    count: bool,
+    /// `capture`: store the operator's capture groups in TX:0..TX:9.
+    capture: bool,
+    /// `setvar` actions declared by this chain link.
+    setvars: Vec<SetVar>,
+}
+
+/// A variable that satisfied a chain link.
+struct LinkHit {
+    /// Reported target label, e.g. `ARGS:id`.
+    label: String,
+    /// Variable name, e.g. `id` for `ARGS:id`.
+    name: String,
+    /// Value the operator was applied to (after transforms).
+    value: String,
+    /// Capture groups, when the link declared `capture`.
+    captures: Vec<String>,
+}
+
+/// Context of the most recent match, used by `%{MATCHED_VAR}` style macros.
+#[derive(Default)]
+struct MatchCtx {
+    /// `(name, value)` of every variable matched by the current link.
+    matched: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Var {
     Args,
+    ArgsNames,
     RequestCookies,
+    RequestCookiesNames,
     RequestUri,
+    RequestUriRaw,
+    RequestPath,
+    RequestFilename,
+    RequestBasename,
     RequestHeaders,
+    RequestHeadersNames,
     RequestBody,
+    RequestBodyLength,
     RequestMethod,
     RequestLine,
+    RequestProtocol,
+    QueryString,
     ResponseHeaders,
     ResponseBody,
     ResponseStatus,
+    Files,
+    FilesNames,
+    Xml,
     Tx,
+    ReqBodyProcessor,
+    /// `MATCHED_VAR`: value of the most recently matched variable.
+    MatchedVar,
+    /// `MATCHED_VARS`: every value matched by the previous chain link.
+    MatchedVars,
+    /// `MATCHED_VAR_NAME`: name of the most recently matched variable.
+    MatchedVarName,
+    /// `MATCHED_VARS_NAMES`: names of every variable matched so far.
+    MatchedVarsNames,
 }
 
 impl Var {
     fn label(self) -> &'static str {
         match self {
             Var::Args => "ARGS",
+            Var::ArgsNames => "ARGS_NAMES",
             Var::RequestCookies => "REQUEST_COOKIES",
+            Var::RequestCookiesNames => "REQUEST_COOKIES_NAMES",
             Var::RequestUri => "REQUEST_URI",
+            Var::RequestUriRaw => "REQUEST_URI_RAW",
+            Var::RequestPath => "REQUEST_PATH",
+            Var::RequestFilename => "REQUEST_FILENAME",
+            Var::RequestBasename => "REQUEST_BASENAME",
             Var::RequestHeaders => "REQUEST_HEADERS",
+            Var::RequestHeadersNames => "REQUEST_HEADERS_NAMES",
             Var::RequestBody => "REQUEST_BODY",
+            Var::RequestBodyLength => "REQUEST_BODY_LENGTH",
             Var::RequestMethod => "REQUEST_METHOD",
             Var::RequestLine => "REQUEST_LINE",
+            Var::RequestProtocol => "REQUEST_PROTOCOL",
+            Var::QueryString => "QUERY_STRING",
             Var::ResponseHeaders => "RESPONSE_HEADERS",
             Var::ResponseBody => "RESPONSE_BODY",
             Var::ResponseStatus => "RESPONSE_STATUS",
+            Var::Files => "FILES",
+            Var::FilesNames => "FILES_NAMES",
+            Var::Xml => "XML",
             Var::Tx => "TX",
+            Var::ReqBodyProcessor => "REQBODY_PROCESSOR",
+            Var::MatchedVar => "MATCHED_VAR",
+            Var::MatchedVars => "MATCHED_VARS",
+            Var::MatchedVarName => "MATCHED_VAR_NAME",
+            Var::MatchedVarsNames => "MATCHED_VARS_NAMES",
         }
+    }
+
+    /// Variables that can carry a `:selector` suffix.
+    fn selectable(self) -> bool {
+        matches!(
+            self,
+            Var::Args
+                | Var::ArgsNames
+                | Var::RequestCookies
+                | Var::RequestCookiesNames
+                | Var::RequestHeaders
+                | Var::RequestHeadersNames
+                | Var::ResponseHeaders
+                | Var::Files
+                | Var::FilesNames
+                | Var::Xml
+                | Var::Tx
+        )
     }
 }
 
@@ -107,7 +206,11 @@ impl Var {
 pub struct VarSpec {
     var: Var,
     selector: Option<String>,
+    /// `TX:/^prefix_/`: a regex selector over TX variable names.
+    selector_re: Option<Regex>,
     exclude: bool,
+    /// `&VAR` in ModSecurity: match on the occurrence count instead of the value.
+    count: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +228,24 @@ pub enum Transform {
     Utf8ToUnicode,
     EscapeSeqDecode,
     NormalizePath,
+    /// Windows path normalization (backslashes, drive letters, dot segments).
+    NormalizePathWin,
+    /// Strip every whitespace character.
+    RemoveWhitespace,
+    /// Replace `/* ... */` comments with a single space.
+    ReplaceComments,
+    /// Remove `/* ... */` comments entirely.
+    RemoveComments,
+    /// Remove the `/*` and `*/` markers but keep the comment body.
+    RemoveCommentsChar,
+    /// Neutralize shell metacharacters used for command-line injection.
+    CmdLine,
+    /// Replace the value with its byte length.
+    Length,
+    /// Hex-encode the value.
+    HexEncode,
+    /// SHA-1 hex digest of the value.
+    Sha1,
 }
 
 impl Transform {
@@ -143,8 +264,25 @@ impl Transform {
             Transform::Utf8ToUnicode => utf8_to_unicode(s),
             Transform::EscapeSeqDecode => escape_seq_decode(s),
             Transform::NormalizePath => normalize_path(s),
+            Transform::NormalizePathWin => normalize_path_win(s),
+            Transform::RemoveWhitespace => remove_whitespace(s),
+            Transform::ReplaceComments => replace_comments(s, " "),
+            Transform::RemoveComments => replace_comments(s, ""),
+            Transform::RemoveCommentsChar => remove_comments_char(s),
+            Transform::CmdLine => cmd_line(s),
+            Transform::Length => s.len().to_string(),
+            Transform::HexEncode => hex_encode(s),
+            Transform::Sha1 => sha1_hex(s),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 pub enum Operator {
@@ -159,18 +297,47 @@ pub enum Operator {
     DetectSqli(Regex),
     DetectXss(Regex),
     Unconditional,
+    /// `@streq`: case-sensitive string equality.
+    StrEq(String),
+    /// `@lt`/`@le`/`@gt`/`@ge`: numeric comparison against a (macro-capable) argument.
+    Numeric(NumOp, String),
+    /// `@ipMatch`: CIDR list.
+    IpMatch(Vec<(IpAddr, u8)>),
+    /// `@validateByteRange`: allowed byte ranges.
+    ByteRange(Vec<(u8, u8)>),
+    /// `@validateUtf8Encoding`.
+    ValidateUtf8,
+    /// `@validateUrlEncoding`.
+    ValidateUrlEncoding,
+}
+
+/// Runtime transaction variables. Keys are lower-cased: CRS mixes `tx.foo`
+/// and `TX:FOO` for the same variable.
+type TxMap = HashMap<String, String>;
+
+fn tx_get<'a>(tx: &'a TxMap, name: &str) -> Option<&'a str> {
+    tx.get(&name.to_ascii_lowercase()).map(|s| s.as_str())
 }
 
 impl Operator {
-    fn matches(&self, val: &str) -> bool {
+    fn matches(&self, val: &str, tx: &TxMap) -> bool {
         match self {
             Operator::Rx(re) | Operator::DetectSqli(re) | Operator::DetectXss(re) => {
                 re.is_match(val)
             }
             Operator::FancyRx(re) => re.is_match(val).unwrap_or(false),
             Operator::Contains(s) => val.to_lowercase().contains(s),
-            Operator::Eq(s) => val.to_lowercase() == *s,
-            Operator::Within(s) => s.contains(&val.to_lowercase()),
+            Operator::Eq(s) => {
+                if let (Ok(a), Ok(b)) = (val.trim().parse::<f64>(), s.trim().parse::<f64>()) {
+                    a == b
+                } else {
+                    val.to_lowercase() == *s
+                }
+            }
+            // `@within` compares against a pipe-delimited policy list that the
+            // CRS builds in `tx.*` (allowed methods, content types, versions).
+            // The list is a macro, so it has to be expanded at match time.
+            Operator::Within(s) => resolve_arg(s, tx).to_lowercase().contains(&val.to_lowercase()),
             Operator::BeginsWith(s) => val.to_lowercase().starts_with(s),
             Operator::EndsWith(s) => val.to_lowercase().ends_with(s),
             Operator::Pm(phrases) => {
@@ -178,6 +345,54 @@ impl Operator {
                 phrases.iter().any(|p| lower.contains(p))
             }
             Operator::Unconditional => true,
+            Operator::StrEq(s) => val == resolve_arg(s, tx),
+            Operator::Numeric(op, arg) => {
+                let rhs = resolve_arg(arg, tx);
+                let a = match val.trim().parse::<f64>() {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                };
+                let b = match rhs.trim().parse::<f64>() {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                };
+                match op {
+                    NumOp::Lt => a < b,
+                    NumOp::Le => a <= b,
+                    NumOp::Gt => a > b,
+                    NumOp::Ge => a >= b,
+                }
+            }
+            Operator::IpMatch(nets) => match val.trim().parse::<IpAddr>() {
+                Ok(ip) => nets.iter().any(|(net, prefix)| cidr_contains(*net, *prefix, ip)),
+                Err(_) => false,
+            },
+            Operator::ByteRange(ranges) => val
+                .as_bytes()
+                .iter()
+                .all(|b| ranges.iter().any(|(lo, hi)| b >= lo && b <= hi)),
+            Operator::ValidateUtf8 => !val.contains('\u{FFFD}'),
+            Operator::ValidateUrlEncoding => valid_url_encoding(val),
+        }
+    }
+
+    /// Capture groups of the last match, as ModSecurity's `capture` action
+    /// stores them in TX:0..TX:9. Index 0 is the whole match.
+    fn captures(&self, val: &str) -> Vec<String> {
+        match self {
+            Operator::Rx(re) => match re.captures(val) {
+                Some(c) => (0..c.len().min(10))
+                    .map(|i| c.get(i).map(|m| m.as_str().to_string()).unwrap_or_default())
+                    .collect(),
+                None => Vec::new(),
+            },
+            Operator::FancyRx(re) => match re.captures(val) {
+                Ok(Some(c)) => (0..c.len().min(10))
+                    .map(|i| c.get(i).map(|m| m.as_str().to_string()).unwrap_or_default())
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
         }
     }
 }
@@ -187,21 +402,29 @@ impl VarSpec {
         if t.label != self.var.label() {
             return false;
         }
+        let Some(sel) = &self.selector else {
+            return true;
+        };
+        let Some(n) = &t.name else {
+            return false;
+        };
+        if let Some(re) = &self.selector_re {
+            return re.is_match(n);
+        }
+        match self.var {
+            // HTTP header names are case-insensitive; ARGS names are exact.
+            Var::RequestHeaders
+            | Var::ResponseHeaders
+            | Var::RequestHeadersNames
+            | Var::Tx => n.eq_ignore_ascii_case(sel),
+            _ => n == sel,
+        }
+    }
+
+    fn label(&self) -> String {
         match &self.selector {
-            None => true,
-            Some(sel) => match &t.name {
-                // HTTP header names are case-insensitive; ARGS names are exact.
-                Some(n)
-                    if matches!(
-                        self.var,
-                        Var::RequestHeaders | Var::ResponseHeaders | Var::Tx
-                    ) =>
-                {
-                    n.eq_ignore_ascii_case(sel)
-                }
-                Some(n) => n == sel,
-                None => false,
-            },
+            Some(sel) => format!("{}:{}", self.var.label(), sel),
+            None => self.var.label().to_string(),
         }
     }
 }
@@ -220,7 +443,72 @@ fn vars_match(vars: &[VarSpec], t: &Target) -> bool {
 }
 
 impl RuleCond {
-    fn match_target(&self, t: &Target) -> Option<String> {
+    /// True when the link is expressed through the `MATCHED_*` family.
+    fn uses_matched_vars(&self) -> bool {
+        self.vars.iter().any(|v| {
+            matches!(
+                v.var,
+                Var::MatchedVar
+                    | Var::MatchedVars
+                    | Var::MatchedVarName
+                    | Var::MatchedVarsNames
+            )
+        })
+    }
+
+    /// Candidates for a `MATCHED_*` link: the values (or names) matched by
+    /// the previous link of the chain.
+    fn matched_candidates(&self, prev: &[LinkHit]) -> Vec<LinkHit> {
+        let mut out = Vec::new();
+        for v in &self.vars {
+            match v.var {
+                Var::MatchedVar => {
+                    if let Some(last) = prev.last() {
+                        out.push(LinkHit {
+                            label: last.label.clone(),
+                            name: last.name.clone(),
+                            value: last.value.clone(),
+                            captures: Vec::new(),
+                        });
+                    }
+                }
+                Var::MatchedVars => {
+                    for h in prev {
+                        out.push(LinkHit {
+                            label: h.label.clone(),
+                            name: h.name.clone(),
+                            value: h.value.clone(),
+                            captures: Vec::new(),
+                        });
+                    }
+                }
+                Var::MatchedVarName => {
+                    if let Some(last) = prev.last() {
+                        out.push(LinkHit {
+                            label: last.label.clone(),
+                            name: last.name.clone(),
+                            value: last.name.clone(),
+                            captures: Vec::new(),
+                        });
+                    }
+                }
+                Var::MatchedVarsNames => {
+                    for h in prev {
+                        out.push(LinkHit {
+                            label: h.label.clone(),
+                            name: h.name.clone(),
+                            value: h.name.clone(),
+                            captures: Vec::new(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn match_target(&self, t: &Target, tx: &TxMap) -> Option<LinkHit> {
         if !vars_match(&self.vars, t) {
             return None;
         }
@@ -228,9 +516,9 @@ impl RuleCond {
         for tr in &self.transforms {
             val = tr.apply(&val);
         }
-        let mut hit = self.op.matches(&val);
+        let mut hit = self.op.matches(&val, tx);
         if !hit && self.match_raw_lower {
-            hit = self.op.matches(&t.raw.to_lowercase());
+            hit = self.op.matches(&t.raw.to_lowercase(), tx);
         }
         if self.negated {
             hit = !hit;
@@ -247,44 +535,127 @@ impl RuleCond {
                 break;
             }
         }
-        Some(label)
+        // ModSecurity's MATCHED_VAR_NAME is the qualified name, e.g. `ARGS:id`.
+        let name = match &t.name {
+            Some(n) => format!("{}:{}", t.label, n),
+            None => t.label.to_string(),
+        };
+        let captures = if self.capture {
+            self.op.captures(&val)
+        } else {
+            Vec::new()
+        };
+        Some(LinkHit {
+            label,
+            name,
+            value: val,
+            captures,
+        })
     }
 }
 
 impl Rule {
-    fn matched_targets(&self, targets: &[Target]) -> Vec<String> {
-        if self.conds.len() == 1 {
-            let cond = &self.conds[0];
-            let mut labels = Vec::new();
-            for t in targets {
-                if let Some(label) = cond.match_target(t) {
-                    if !labels.contains(&label) {
-                        labels.push(label);
+    /// Evaluates the rule and its chain links against the targets.
+    ///
+    /// Links are evaluated in order. Each link may narrow the match down and
+    /// may contribute `setvar` actions and `capture` groups, both of which are
+    /// visible to the following links.
+    fn evaluate(&self, base_targets: &[Target], tx: &mut TxMap) -> Vec<String> {
+        let mut targets = base_targets.to_vec();
+        sync_tx_targets(&mut targets, tx);
+        let mut labels: Vec<String> = Vec::new();
+        let mut count_labels: Vec<String> = Vec::new();
+        let mut prev: Vec<LinkHit> = Vec::new();
+
+        for cond in &self.conds {
+            if cond.count {
+                let n = targets.iter().filter(|t| vars_match(&cond.vars, t)).count();
+                let mut hit = cond.op.matches(&n.to_string(), tx);
+                if cond.negated {
+                    hit = !hit;
+                }
+                if !hit {
+                    return Vec::new();
+                }
+                if count_labels.is_empty() {
+                    if let Some(v) = cond.vars.first() {
+                        count_labels.push(v.label());
+                    }
+                }
+                let ctx = MatchCtx::default();
+                for sv in &cond.setvars {
+                    apply_setvar(tx, &ctx, sv);
+                }
+                sync_tx_targets(&mut targets, tx);
+                continue;
+            }
+
+            let mut hits: Vec<LinkHit> = Vec::new();
+            for t in &targets {
+                if let Some(hit) = cond.match_target(t, tx) {
+                    hits.push(hit);
+                }
+            }
+            if cond.uses_matched_vars() {
+                for mut cand in cond.matched_candidates(&prev) {
+                    for tr in &cond.transforms {
+                        cand.value = tr.apply(&cand.value);
+                    }
+                    let mut hit = cond.op.matches(&cand.value, tx);
+                    if !hit && cond.match_raw_lower {
+                        hit = cond.op.matches(&cand.value.to_lowercase(), tx);
+                    }
+                    if cond.negated {
+                        hit = !hit;
+                    }
+                    if !hit {
+                        continue;
+                    }
+                    if cond.capture {
+                        cand.captures = cond.op.captures(&cand.value);
+                    }
+                    hits.push(cand);
+                }
+            }
+            if hits.is_empty() {
+                return Vec::new();
+            }
+
+            // The first link reports the matched variables; the links after it
+            // only narrow the match down.
+            if labels.is_empty() {
+                for h in &hits {
+                    if !labels.contains(&h.label) {
+                        labels.push(h.label.clone());
                     }
                 }
             }
-            return labels;
-        }
-        // Chain: every link must match; emit one match using the first link's target.
-        let mut first = None;
-        for (i, cond) in self.conds.iter().enumerate() {
-            let mut found = None;
-            for t in targets {
-                if let Some(label) = cond.match_target(t) {
-                    found = Some(label);
-                    break;
+
+            let mut ctx = MatchCtx::default();
+            for h in &hits {
+                ctx.matched.push((h.name.clone(), h.value.clone()));
+                if cond.capture {
+                    store_captures(tx, &h.captures);
                 }
-            }
-            match found {
-                Some(label) => {
-                    if i == 0 {
-                        first = Some(label);
+                if !cond.uses_matched_vars() {
+                    // ModSecurity runs `setvar` once per matched variable.
+                    for sv in &cond.setvars {
+                        apply_setvar(tx, &ctx, sv);
                     }
                 }
-                None => return Vec::new(),
             }
+            if cond.uses_matched_vars() {
+                for sv in &cond.setvars {
+                    apply_setvar(tx, &ctx, sv);
+                }
+            }
+            sync_tx_targets(&mut targets, tx);
+            prev = hits;
         }
-        first.into_iter().collect()
+        if labels.is_empty() {
+            return count_labels;
+        }
+        labels
     }
 }
 
@@ -378,9 +749,21 @@ impl RuleSet {
             let text = fs::read_to_string(&file)
                 .map_err(|e| format!("{}: {}", file.display(), e))?;
             let label = file.display().to_string();
-            parse_into(&text, &label, paranoia_level, &mut stats, &mut rules, &mut updates);
+            let base_dir = file.parent().map(|p| p.to_path_buf());
+            parse_into(
+                &text,
+                &label,
+                base_dir.as_deref(),
+                paranoia_level,
+                &mut stats,
+                &mut rules,
+                &mut updates,
+            );
         }
         apply_target_updates(&mut rules, &updates);
+        // ModSecurity evaluates phase 1 rules of every file before phase 2
+        // rules of any file; a stable sort keeps file order inside a phase.
+        rules.sort_by_key(|r| r.phase);
         stats.loaded = rules.len();
         Ok((RuleSet { rules }, stats))
     }
@@ -388,45 +771,79 @@ impl RuleSet {
     /// Inbound rules only: phases 1 and 2.
     pub fn inspect(&self, req: &HttpRequest) -> Vec<RuleMatch> {
         let targets = build_targets(req);
-        self.match_rules(&targets, |phase| phase <= 2)
+        self.match_rules(&targets, |phase| phase <= 2, None)
     }
 
     /// Outbound rules only: phases 3 and 4. Request targets are included so
     /// rules can still reference REQUEST_URI/ARGS alongside response targets.
+    ///
+    /// The transaction is seeded with the phase 1 initialization rules first,
+    /// so the response rules see the same variable state (paranoia levels,
+    /// thresholds, anomaly score values) that the request phase produced.
     pub fn inspect_outbound(&self, req: &HttpRequest, resp: &HttpResponse) -> Vec<RuleMatch> {
         let mut targets = build_targets(req);
         targets.extend(build_response_targets(resp));
-        self.match_rules(&targets, |phase| phase == 3 || phase == 4)
+        let seed = self.seed_tx(&targets);
+        self.match_rules(&targets, |phase| phase == 3 || phase == 4, Some(&seed))
     }
 
-    fn match_rules<F: Fn(u8) -> bool>(&self, targets: &[Target], include: F) -> Vec<RuleMatch> {
+    /// Runs the phase 1 bookkeeping rules to build the initial transaction
+    /// state (thresholds, paranoia levels, anomaly score values).
+    ///
+    /// The request targets are passed in because the phase 1 count rules
+    /// (`&REQUEST_HEADERS:Host "@eq 0"` and friends) describe the request
+    /// itself: seeding them against an empty target set would make every
+    /// request look like a missing-header violation.
+    fn seed_tx(&self, targets: &[Target]) -> TxMap {
+        let mut tx = TxMap::new();
+        let empty_ctx = MatchCtx::default();
+        for rule in self.rules.iter().filter(|r| r.init) {
+            if rule.always {
+                for sv in &rule.setvars {
+                    apply_setvar(&mut tx, &empty_ctx, sv);
+                }
+            } else {
+                rule.evaluate(targets, &mut tx);
+            }
+        }
+        tx
+    }
+
+    fn match_rules<F: Fn(u8) -> bool>(
+        &self,
+        targets: &[Target],
+        include: F,
+        seed: Option<&TxMap>,
+    ) -> Vec<RuleMatch> {
         let mut matches = Vec::new();
         let mut seen: HashSet<(u32, String)> = HashSet::new();
-        let mut tx: HashMap<String, String> = HashMap::new();
+        let mut tx: TxMap = seed.cloned().unwrap_or_default();
+        let mut removed: HashSet<u32> = HashSet::new();
+        let empty_ctx = MatchCtx::default();
+
         for rule in &self.rules {
             if !include(rule.phase) {
                 continue;
             }
-            // TX entries are exposed as targets so rules see values set by
-            // earlier rules in this pass.
-            let combined: Option<Vec<Target>> = if tx.is_empty() {
-                None
-            } else {
-                let mut all = targets.to_vec();
-                let mut entries: Vec<(&String, &String)> = tx.iter().collect();
-                entries.sort_by(|a, b| a.0.cmp(b.0));
-                for (k, v) in entries {
-                    all.push(Target {
-                        label: "TX",
-                        name: Some(k.clone()),
-                        raw: v.clone(),
-                        normalized: normalize_tx(v),
-                    });
+            if removed.contains(&rule.id) {
+                continue;
+            }
+            if rule.always {
+                for sv in &rule.setvars {
+                    apply_setvar(&mut tx, &empty_ctx, sv);
                 }
-                Some(all)
-            };
-            let eval_targets: &[Target] = combined.as_deref().unwrap_or(targets);
-            let hits = rule.matched_targets(eval_targets);
+                continue;
+            }
+            let hits = rule.evaluate(targets, &mut tx);
+            if hits.is_empty() {
+                continue;
+            }
+            for id in &rule.remove_ids {
+                removed.insert(*id);
+            }
+            if rule.nolog {
+                continue;
+            }
             for target in &hits {
                 if seen.insert((rule.id, target.clone())) {
                     matches.push(RuleMatch {
@@ -438,13 +855,33 @@ impl RuleSet {
                     });
                 }
             }
-            if !hits.is_empty() {
-                for sv in &rule.setvars {
-                    apply_setvar(&mut tx, sv);
-                }
-            }
         }
         matches
+    }
+}
+
+/// Rebuilds the `TX` targets from the transaction variables.
+fn sync_tx_targets(targets: &mut Vec<Target>, tx: &TxMap) {
+    targets.retain(|t| t.label != "TX");
+    let mut entries: Vec<(&String, &String)> = tx.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in entries {
+        targets.push(Target {
+            label: "TX",
+            name: Some(k.clone()),
+            raw: v.clone(),
+            normalized: normalize_tx(v),
+        });
+    }
+}
+
+/// Stores capture groups in TX:0..TX:9.
+fn store_captures(tx: &mut TxMap, captures: &[String]) {
+    for (i, c) in captures.iter().enumerate() {
+        if i >= 10 {
+            break;
+        }
+        tx.insert(i.to_string(), c.clone());
     }
 }
 
@@ -456,23 +893,31 @@ fn normalize_tx(input: &str) -> String {
     compress_whitespace(&no_nulls.to_lowercase())
 }
 
-fn apply_setvar(tx: &mut HashMap<String, String>, sv: &SetVar) {
+fn apply_setvar(tx: &mut TxMap, ctx: &MatchCtx, sv: &SetVar) {
     match sv {
         SetVar::Set { name, value } => {
-            let expanded = expand_tx_macros(value, tx);
-            tx.insert(name.clone(), expanded);
+            // ModSecurity expands macros in the variable name as well.
+            let key = expand_tx_macros(name, tx, Some(ctx)).to_ascii_lowercase();
+            let expanded = expand_tx_macros(value, tx, Some(ctx));
+            tx.insert(key, expanded);
         }
         SetVar::Add { name, delta } => {
-            let current = tx
-                .get(name)
+            let key = name.to_ascii_lowercase();
+            let current = tx.get(&key).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+            tx.insert(key, (current + delta).to_string());
+        }
+        SetVar::AddRef { name, ref_name, sign } => {
+            let key = name.to_ascii_lowercase();
+            let current = tx.get(&key).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+            let add = tx_get(tx, ref_name)
                 .and_then(|v| v.trim().parse::<i64>().ok())
                 .unwrap_or(0);
-            tx.insert(name.clone(), (current + delta).to_string());
+            tx.insert(key, (current + sign * add).to_string());
         }
     }
 }
 
-fn expand_tx_macros(value: &str, tx: &HashMap<String, String>) -> String {
+fn expand_tx_macros(value: &str, tx: &TxMap, ctx: Option<&MatchCtx>) -> String {
     let bytes = value.as_bytes();
     let mut out = String::with_capacity(value.len());
     let mut i = 0;
@@ -480,17 +925,44 @@ fn expand_tx_macros(value: &str, tx: &HashMap<String, String>) -> String {
         if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
             if let Some(rel_end) = value[i + 2..].find('}') {
                 let inner = value[i + 2..i + 2 + rel_end].trim().to_ascii_lowercase();
-                if let Some(name) = inner.strip_prefix("tx.") {
-                    let resolved = match name {
-                        "critical_anomaly_score" => "5",
-                        "error_anomaly_score" => "4",
-                        "warning_anomaly_score" => "3",
-                        "notice_anomaly_score" => "2",
-                        "info_anomaly_score" => "1",
-                        other => tx.get(other).map(|s| s.as_str()).unwrap_or(""),
-                    };
-                    out.push_str(resolved);
-                }
+                let resolved = match inner.as_str() {
+                    "tx.critical_anomaly_score" => "5".to_string(),
+                    "tx.error_anomaly_score" => "4".to_string(),
+                    "tx.warning_anomaly_score" => "3".to_string(),
+                    "tx.notice_anomaly_score" => "2".to_string(),
+                    "tx.info_anomaly_score" => "1".to_string(),
+                    "matched_var" => ctx
+                        .and_then(|c| c.matched.last())
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default(),
+                    "matched_var_name" => ctx
+                        .and_then(|c| c.matched.last())
+                        .map(|(n, _)| n.clone())
+                        .unwrap_or_default(),
+                    "matched_vars" => ctx
+                        .map(|c| {
+                            c.matched
+                                .iter()
+                                .map(|(_, v)| v.clone())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default(),
+                    "matched_vars_names" => ctx
+                        .map(|c| {
+                            c.matched
+                                .iter()
+                                .map(|(n, _)| n.clone())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default(),
+                    _ => match inner.strip_prefix("tx.") {
+                        Some(name) => tx_get(tx, name).unwrap_or("").to_string(),
+                        None => String::new(),
+                    },
+                };
+                out.push_str(&resolved);
                 i += 2 + rel_end + 1;
                 continue;
             }
@@ -500,6 +972,15 @@ fn expand_tx_macros(value: &str, tx: &HashMap<String, String>) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Resolve an operator argument that may contain `%{tx.name}` macros.
+fn resolve_arg(arg: &str, tx: &TxMap) -> String {
+    if arg.contains("%{") {
+        expand_tx_macros(arg, tx, None)
+    } else {
+        arg.to_string()
+    }
 }
 
 struct TargetUpdate {
@@ -531,10 +1012,10 @@ fn builtin_rule(id: u32, msg: &str, severity: Severity, score: i32, pattern: &st
     );
     let cond = RuleCond {
         vars: vec![
-            VarSpec { var: Var::Args, selector: None, exclude: false },
-            VarSpec { var: Var::RequestUri, selector: None, exclude: false },
-            VarSpec { var: Var::RequestHeaders, selector: None, exclude: false },
-            VarSpec { var: Var::RequestBody, selector: None, exclude: false },
+            VarSpec { var: Var::Args, selector: None, selector_re: None, exclude: false, count: false },
+            VarSpec { var: Var::RequestUri, selector: None, selector_re: None, exclude: false, count: false },
+            VarSpec { var: Var::RequestHeaders, selector: None, selector_re: None, exclude: false, count: false },
+            VarSpec { var: Var::RequestBody, selector: None, selector_re: None, exclude: false, count: false },
         ],
         op,
         negated: false,
@@ -547,6 +1028,9 @@ fn builtin_rule(id: u32, msg: &str, severity: Severity, score: i32, pattern: &st
             Transform::CompressWhitespace,
         ],
         match_raw_lower: true,
+        count: false,
+        capture: false,
+        setvars: Vec::new(),
     };
     Rule {
         id,
@@ -556,6 +1040,10 @@ fn builtin_rule(id: u32, msg: &str, severity: Severity, score: i32, pattern: &st
         phase: 2,
         conds: vec![cond],
         setvars: Vec::new(),
+        nolog: false,
+        always: false,
+        init: false,
+        remove_ids: Vec::new(),
     }
 }
 
@@ -570,11 +1058,244 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     for p in entries {
         if p.is_dir() {
             collect_files(&p, out)?;
-        } else if p.is_file() {
+        } else if p.is_file()
+            && p.extension().map(|e| e.eq_ignore_ascii_case("conf")).unwrap_or(false)
+        {
             out.push(p);
         }
     }
     Ok(())
+}
+
+/// Extract XML targets for the `XML:/*` and `XML://@*` selectors:
+/// `/*` yields the text of the root element's direct children, `//@*`
+/// yields every attribute value in the document.
+pub(crate) fn xml_targets(body: &str) -> Vec<(String, String)> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    const MAX_XML_EVENTS: usize = 20_000;
+    const MAX_XML_DEPTH: usize = 64;
+
+    let mut out = Vec::new();
+    let mut reader = Reader::from_str(body);
+    let mut depth = 0usize;
+    let mut pending: Option<String> = None;
+    let mut events = 0usize;
+
+    loop {
+        events += 1;
+        if events > MAX_XML_EVENTS {
+            break;
+        }
+        let ev = match reader.read_event() {
+            Ok(e) => e,
+            Err(_) => break,
+        };
+        match ev {
+            Event::Start(e) => {
+                depth += 1;
+                if depth <= MAX_XML_DEPTH {
+                    push_xml_attrs(&e, &mut out);
+                }
+                if depth == 2 {
+                    pending = Some(String::new());
+                }
+            }
+            Event::Empty(e) => {
+                if depth + 1 <= MAX_XML_DEPTH {
+                    push_xml_attrs(&e, &mut out);
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    if let Some(text) = pending.take() {
+                        let s = text.trim().to_string();
+                        if !s.is_empty() {
+                            out.push(("/*".to_string(), s));
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Text(t) => {
+                if depth == 2 {
+                    if let Some(buf) = pending.as_mut() {
+                        let content = t.xml10_content();
+                        let s = content.trim().to_string();
+                        if !s.is_empty() {
+                            buf.push_str(&s);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_xml_attrs(e: &quick_xml::events::BytesStart, out: &mut Vec<(String, String)>) {
+    for attr in e.attributes().flatten() {
+        if let Ok(v) = attr.unescape_value() {
+            let s = v.trim().to_string();
+            if !s.is_empty() {
+                out.push(("//@*".to_string(), s));
+            }
+        }
+    }
+}
+
+/// Load a `@pmFromFile` phrase list. The path resolves relative to the
+/// directory of the `.conf` file that references it.
+fn load_phrase_file(name: &str, base_dir: Option<&Path>) -> Result<Vec<String>, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("@pmFromFile missing file name".to_string());
+    }
+    let rel = Path::new(trimmed);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if rel.is_absolute() {
+        candidates.push(rel.to_path_buf());
+    } else {
+        if let Some(dir) = base_dir {
+            candidates.push(dir.join(rel));
+        }
+        candidates.push(rel.to_path_buf());
+    }
+    for c in &candidates {
+        if let Ok(text) = fs::read_to_string(c) {
+            let phrases: Vec<String> = text
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(|l| l.to_lowercase())
+                .collect();
+            if phrases.is_empty() {
+                return Err(format!("{}: phrase list is empty", c.display()));
+            }
+            return Ok(phrases);
+        }
+    }
+    Err(format!("cannot read phrase file {}", trimmed))
+}
+
+fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((ip_s, prefix_s)) = s.split_once('/') {
+        let ip: IpAddr = ip_s.trim().parse().ok()?;
+        let prefix: u8 = prefix_s.trim().parse().ok()?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return None;
+        }
+        Some((ip, prefix))
+    } else {
+        let ip: IpAddr = s.parse().ok()?;
+        let prefix = if ip.is_ipv4() { 32 } else { 128 };
+        Some((ip, prefix))
+    }
+}
+
+fn parse_cidr_list(arg: &str) -> Result<Vec<(IpAddr, u8)>, String> {
+    let mut out = Vec::new();
+    for part in arg.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        match parse_cidr(item) {
+            Some(c) => out.push(c),
+            None => return Err(format!("invalid CIDR {:?}", item)),
+        }
+    }
+    if out.is_empty() {
+        return Err("@ipMatch: no networks".to_string());
+    }
+    Ok(out)
+}
+
+fn cidr_contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+    match (net, ip) {
+        (IpAddr::V4(n), IpAddr::V4(a)) => {
+            if prefix > 32 {
+                return false;
+            }
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            u32::from(n) & mask == u32::from(a) & mask
+        }
+        (IpAddr::V6(n), IpAddr::V6(a)) => {
+            if prefix > 128 {
+                return false;
+            }
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            u128::from(n) & mask == u128::from(a) & mask
+        }
+        _ => false,
+    }
+}
+
+fn parse_byte_ranges(arg: &str) -> Result<Vec<(u8, u8)>, String> {
+    let mut out = Vec::new();
+    for part in arg.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (lo, hi) = match item.split_once('-') {
+            Some((a, b)) => {
+                let lo: u8 = a
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid byte range {:?}", item))?;
+                let hi: u8 = b
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid byte range {:?}", item))?;
+                (lo, hi)
+            }
+            None => {
+                let v: u8 = item.parse().map_err(|_| format!("invalid byte {:?}", item))?;
+                (v, v)
+            }
+        };
+        if lo > hi {
+            return Err(format!("invalid byte range {:?}", item));
+        }
+        out.push((lo, hi));
+    }
+    if out.is_empty() {
+        return Err("@validateByteRange: no ranges".to_string());
+    }
+    Ok(out)
+}
+
+fn valid_url_encoding(val: &str) -> bool {
+    let b = val.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() {
+                return false;
+            }
+            if hex_val(b[i + 1]).is_none() || hex_val(b[i + 2]).is_none() {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn compile_regex(pattern: &str) -> Result<Regex, String> {
@@ -919,6 +1640,102 @@ fn normalize_path(input: &str) -> String {
     out
 }
 
+/// Windows-flavoured path normalization: backslashes become slashes, the drive
+/// letter is dropped and dot segments are resolved.
+fn normalize_path_win(input: &str) -> String {
+    let mut s = input.replace('\\', "/");
+    if s.len() >= 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic() {
+        s = s[2..].to_string();
+    }
+    normalize_path(&s)
+}
+
+fn remove_whitespace(input: &str) -> String {
+    input.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Replaces every `/* ... */` block with `repl`.
+fn replace_comments(input: &str, repl: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let mut j = i + 2;
+            while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                j += 1;
+            }
+            out.push_str(repl);
+            if j + 1 < bytes.len() {
+                i = j + 2;
+            } else {
+                i = bytes.len();
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Strips the comment markers but keeps the comment body.
+fn remove_comments_char(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let mut j = i + 2;
+            while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                j += 1;
+            }
+            if j + 1 < bytes.len() {
+                out.push_str(&input[i + 2..j]);
+                i = j + 2;
+            } else {
+                out.push_str(&input[i + 2..]);
+                i = bytes.len();
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Neutralizes shell metacharacters so command-injection payloads lose their
+/// separators while remaining readable to the rule patterns.
+fn cmd_line(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            '`' | '$' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{' | '}' | '[' | ']' | '*'
+            | '?' | '!' | '#' | '\\' | '\'' | '"' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn hex_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn sha1_hex(input: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(input.as_bytes());
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // --- line joining / tokenizing / quoting helpers ---
 
 fn logical_lines(text: &str) -> Vec<(usize, String)> {
@@ -1091,44 +1908,77 @@ fn parse_vars(spec: &str) -> Result<Vec<VarSpec>, String> {
         if item.is_empty() {
             continue;
         }
-        let (exclude, rest) = match item.strip_prefix('!') {
+        let (count, rest) = match item.strip_prefix('&') {
             Some(r) => (true, r.trim()),
             None => (false, item),
+        };
+        let (exclude, rest) = match rest.strip_prefix('!') {
+            Some(r) => (true, r.trim()),
+            None => (false, rest),
         };
         let (name_part, selector) = match rest.split_once(':') {
             Some((n, s)) => (n.trim(), Some(s.trim().to_string())),
             None => (rest, None),
         };
         let var = match name_part.to_ascii_uppercase().as_str() {
-            "ARGS" | "ARGS_GET" | "ARGS_POST" => Var::Args,
+            "ARGS" | "ARGS_POST" => Var::Args,
+            "ARGS_GET" => Var::Args,
+            "ARGS_NAMES" | "ARGS_GET_NAMES" => Var::ArgsNames,
             "REQUEST_COOKIES" => Var::RequestCookies,
+            "REQUEST_COOKIES_NAMES" => Var::RequestCookiesNames,
             "REQUEST_URI" => Var::RequestUri,
+            "REQUEST_URI_RAW" => Var::RequestUriRaw,
+            "REQUEST_PATH" => Var::RequestPath,
+            "REQUEST_FILENAME" => Var::RequestFilename,
+            "REQUEST_BASENAME" => Var::RequestBasename,
             "REQUEST_HEADERS" => Var::RequestHeaders,
+            "REQUEST_HEADERS_NAMES" => Var::RequestHeadersNames,
             "REQUEST_BODY" => Var::RequestBody,
+            "REQUEST_BODY_LENGTH" => Var::RequestBodyLength,
             "REQUEST_METHOD" => Var::RequestMethod,
             "REQUEST_LINE" => Var::RequestLine,
+            "REQUEST_PROTOCOL" => Var::RequestProtocol,
+            "QUERY_STRING" => Var::QueryString,
             "RESPONSE_HEADERS" => Var::ResponseHeaders,
             "RESPONSE_BODY" => Var::ResponseBody,
             "RESPONSE_STATUS" => Var::ResponseStatus,
+            "FILES" => Var::Files,
+            "FILES_NAMES" => Var::FilesNames,
+            "XML" => Var::Xml,
             "TX" => Var::Tx,
+            "REQBODY_PROCESSOR" => Var::ReqBodyProcessor,
+            "MATCHED_VAR" => Var::MatchedVar,
+            "MATCHED_VARS" => Var::MatchedVars,
+            "MATCHED_VAR_NAME" => Var::MatchedVarName,
+            "MATCHED_VARS_NAMES" => Var::MatchedVarsNames,
             other => return Err(format!("unsupported variable {}", other)),
         };
         if let Some(sel) = &selector {
-            if !matches!(
-                var,
-                Var::Args
-                    | Var::RequestCookies
-                    | Var::RequestHeaders
-                    | Var::ResponseHeaders
-                    | Var::Tx
-            ) {
+            if !var.selectable() {
                 return Err(format!("selector not supported for {}", name_part));
             }
             if sel.is_empty() {
                 return Err("empty variable selector".to_string());
             }
         }
-        out.push(VarSpec { var, selector, exclude });
+        // `TX:/^prefix_/` selects TX variables by name pattern. ModSecurity
+        // allows the same syntax for any selectable variable, and the CRS
+        // uses it to exclude cookies (`!REQUEST_COOKIES:/^_ga(?:_\w+)?$/`).
+        let mut selector_re = None;
+        if let Some(sel) = &selector {
+            if sel.len() >= 2 && sel.starts_with('/') && sel.ends_with('/') {
+                if let Ok(re) = Regex::new(&sel[1..sel.len() - 1]) {
+                    selector_re = Some(re);
+                }
+            }
+        }
+        out.push(VarSpec {
+            var,
+            selector,
+            selector_re,
+            exclude,
+            count,
+        });
     }
     if out.is_empty() {
         return Err("empty variable list".to_string());
@@ -1136,7 +1986,11 @@ fn parse_vars(spec: &str) -> Result<Vec<VarSpec>, String> {
     Ok(out)
 }
 
-fn parse_operator(tokens: &[String], idx: usize) -> Result<(Operator, bool, usize), String> {
+fn parse_operator(
+    tokens: &[String],
+    idx: usize,
+    base_dir: Option<&Path>,
+) -> Result<(Operator, bool, usize), String> {
     let raw_tok = tokens[idx].trim();
     let mut s = match strip_outer_quotes(raw_tok) {
         Some(inner) => inner,
@@ -1162,7 +2016,21 @@ fn parse_operator(tokens: &[String], idx: usize) -> Result<(Operator, bool, usiz
     let opcode_l = opcode.to_ascii_lowercase();
     let needs_arg = matches!(
         opcode_l.as_str(),
-        "@rx" | "@contains" | "@eq" | "@within" | "@beginswith" | "@endswith" | "@pm"
+        "@rx"
+            | "@contains"
+            | "@eq"
+            | "@within"
+            | "@beginswith"
+            | "@endswith"
+            | "@pm"
+            | "@pmfromfile"
+            | "@streq"
+            | "@lt"
+            | "@le"
+            | "@gt"
+            | "@ge"
+            | "@ipmatch"
+            | "@validatebyterange"
     );
     let mut arg_tokens: Vec<String> = Vec::new();
     if needs_arg {
@@ -1209,6 +2077,24 @@ fn parse_operator(tokens: &[String], idx: usize) -> Result<(Operator, bool, usiz
             }
             Operator::Pm(phrases)
         }
+        "@pmfromfile" => {
+            let phrases = load_phrase_file(&arg, base_dir)?;
+            Operator::Pm(phrases)
+        }
+        "@streq" => Operator::StrEq(arg),
+        "@lt" | "@le" | "@gt" | "@ge" => {
+            let op = match opcode_l.as_str() {
+                "@lt" => NumOp::Lt,
+                "@le" => NumOp::Le,
+                "@gt" => NumOp::Gt,
+                _ => NumOp::Ge,
+            };
+            Operator::Numeric(op, arg)
+        }
+        "@ipmatch" => Operator::IpMatch(parse_cidr_list(&arg)?),
+        "@validatebyterange" => Operator::ByteRange(parse_byte_ranges(&arg)?),
+        "@validateutf8encoding" | "@validateutf" => Operator::ValidateUtf8,
+        "@validateurlencoding" => Operator::ValidateUrlEncoding,
         "@detectsqli" => Operator::DetectSqli(compile_regex(SQLI_PATTERN)?),
         "@detectxss" => Operator::DetectXss(compile_regex(XSS_PATTERN)?),
         "@unconditionalmatch" | "@alwaysmatch" => Operator::Unconditional,
@@ -1227,6 +2113,13 @@ struct ParsedActions {
     chain: bool,
     skip_pl: bool,
     phase: u8,
+    nolog: bool,
+    remove_ids: Vec<u32>,
+    /// `capture`: store the operator's capture groups in TX:0..TX:9.
+    capture: bool,
+    /// `tag:'anomaly-evaluation'`: the rule only reports the score, it does
+    /// not contribute to it.
+    anomaly_eval: bool,
 }
 
 fn parse_actions(raw: &str, paranoia_level: u8) -> Result<ParsedActions, String> {
@@ -1240,6 +2133,10 @@ fn parse_actions(raw: &str, paranoia_level: u8) -> Result<ParsedActions, String>
         chain: false,
         skip_pl: false,
         phase: 2,
+        nolog: false,
+        remove_ids: Vec::new(),
+        capture: false,
+        anomaly_eval: false,
     };
     let whole = strip_outer_quotes(raw.trim()).unwrap_or_else(|| raw.trim().to_string());
     for part in split_actions(&whole) {
@@ -1272,15 +2169,34 @@ fn parse_actions(raw: &str, paranoia_level: u8) -> Result<ParsedActions, String>
                         delta: v as i64,
                     });
                 } else if let Some(sv) = parse_setvar_clause(&val) {
+                    // The CRS anomaly score is the rule's contribution to the
+                    // transaction score.
+                    if let Some(delta) = anomaly_score_delta(&sv) {
+                        out.score_override = Some(out.score_override.unwrap_or(0) + delta);
+                    }
                     out.setvars.push(sv);
                 }
             }
             "t" => {
-                let tr = transform_from_str(&val)
-                    .ok_or_else(|| format!("unsupported transform {:?}", val))?;
-                out.transforms.push(tr);
+                if val.eq_ignore_ascii_case("none") {
+                    // ModSecurity's "no transform" marker.
+                } else {
+                    let tr = transform_from_str(&val)
+                        .ok_or_else(|| format!("unsupported transform {:?}", val))?;
+                    out.transforms.push(tr);
+                }
             }
             "chain" => out.chain = true,
+            "capture" => out.capture = true,
+            "nolog" => out.nolog = true,
+            "log" => out.nolog = false,
+            "ctl" => {
+                if let Some(rest) = val.strip_prefix("ruleRemoveById=") {
+                    if let Ok(id) = rest.trim().parse::<u32>() {
+                        out.remove_ids.push(id);
+                    }
+                }
+            }
             "phase" => {
                 out.phase = val
                     .trim()
@@ -1297,6 +2213,9 @@ fn parse_actions(raw: &str, paranoia_level: u8) -> Result<ParsedActions, String>
                 }
             }
             "tag" => {
+                if val.trim().eq_ignore_ascii_case("anomaly-evaluation") {
+                    out.anomaly_eval = true;
+                }
                 if let Some(pl) = parse_tag_paranoia(&val) {
                     if pl > paranoia_level {
                         out.skip_pl = true;
@@ -1333,6 +2252,22 @@ fn severity_score(s: Severity) -> i32 {
     }
 }
 
+/// The score a rule contributes to a transaction.
+///
+/// The Core Rule Set scores through the anomaly score variables, so a rule
+/// that declares one carries that delta. Rules that only report the score
+/// (`tag:'anomaly-evaluation'`) never contribute to it.
+fn rule_score(severity: Severity, delta: i32, anomaly_eval: bool) -> i32 {
+    if anomaly_eval {
+        return 0;
+    }
+    if delta > 0 {
+        delta
+    } else {
+        severity_score(severity)
+    }
+}
+
 fn transform_from_str(s: &str) -> Option<Transform> {
     let key = s.trim();
     if key.eq_ignore_ascii_case("urlDecode") {
@@ -1361,6 +2296,24 @@ fn transform_from_str(s: &str) -> Option<Transform> {
         Some(Transform::EscapeSeqDecode)
     } else if key.eq_ignore_ascii_case("normalizePath") {
         Some(Transform::NormalizePath)
+    } else if key.eq_ignore_ascii_case("normalizePathWin") {
+        Some(Transform::NormalizePathWin)
+    } else if key.eq_ignore_ascii_case("removeWhitespace") {
+        Some(Transform::RemoveWhitespace)
+    } else if key.eq_ignore_ascii_case("replaceComments") {
+        Some(Transform::ReplaceComments)
+    } else if key.eq_ignore_ascii_case("removeComments") {
+        Some(Transform::RemoveComments)
+    } else if key.eq_ignore_ascii_case("removeCommentsChar") {
+        Some(Transform::RemoveCommentsChar)
+    } else if key.eq_ignore_ascii_case("cmdLine") {
+        Some(Transform::CmdLine)
+    } else if key.eq_ignore_ascii_case("length") {
+        Some(Transform::Length)
+    } else if key.eq_ignore_ascii_case("hexEncode") {
+        Some(Transform::HexEncode)
+    } else if key.eq_ignore_ascii_case("sha1") {
+        Some(Transform::Sha1)
     } else {
         None
     }
@@ -1386,21 +2339,50 @@ fn parse_setvar_clause(v: &str) -> Option<SetVar> {
         (0i64, rhs)
     };
     if sign != 0 {
-        let delta = if let Some(inner) = rest.strip_prefix("%{").and_then(|s| s.strip_suffix('}')) {
-            match inner.trim().to_ascii_lowercase().as_str() {
+        if let Some(inner) = rest.strip_prefix("%{").and_then(|s| s.strip_suffix('}')) {
+            let key = inner.trim().to_ascii_lowercase();
+            let delta = match key.as_str() {
                 "tx.critical_anomaly_score" => 5,
                 "tx.error_anomaly_score" => 4,
                 "tx.warning_anomaly_score" => 3,
                 "tx.notice_anomaly_score" => 2,
                 "tx.info_anomaly_score" => 1,
-                _ => return None,
-            }
-        } else {
-            rest.parse::<i64>().ok()?
-        };
+                _ => match key.strip_prefix("tx.") {
+                    Some(ref_name) => {
+                        return Some(SetVar::AddRef {
+                            name,
+                            ref_name: ref_name.to_string(),
+                            sign,
+                        });
+                    }
+                    None => return None,
+                },
+            };
+            return Some(SetVar::Add { name, delta: sign * delta });
+        }
+        let delta = rest.parse::<i64>().ok()?;
         return Some(SetVar::Add { name, delta: sign * delta });
     }
     Some(SetVar::Set { name, value: rhs.to_string() })
+}
+
+/// The CRS anomaly score contribution of a `setvar` clause, if any.
+///
+/// The Core Rule Set scores a request through `tx.inbound_anomaly_score_plN`
+/// (and the outbound counterpart); that delta is the rule's contribution to
+/// the transaction score.
+fn anomaly_score_delta(sv: &SetVar) -> Option<i32> {
+    let (name, delta) = match sv {
+        SetVar::Add { name, delta } => (name, *delta),
+        SetVar::AddRef { name, .. } => (name, 0),
+        SetVar::Set { .. } => return None,
+    };
+    let n = name.to_ascii_lowercase();
+    if n.starts_with("inbound_anomaly_score_pl") || n.starts_with("outbound_anomaly_score_pl") {
+        Some(delta as i32)
+    } else {
+        None
+    }
 }
 
 fn parse_anomaly_setvar(v: &str) -> Option<i32> {
@@ -1448,25 +2430,33 @@ fn parse_tag_paranoia(tag: &str) -> Option<u8> {
     }
 }
 
-fn parse_secrule(line: &str, paranoia_level: u8) -> Result<(RuleCond, ParsedActions), String> {
+fn parse_secrule(
+    line: &str,
+    paranoia_level: u8,
+    base_dir: Option<&Path>,
+) -> Result<(RuleCond, ParsedActions), String> {
     let tokens = split_tokens(line);
     if tokens.len() < 3 {
         return Err("SecRule requires VARIABLES and OPERATOR".to_string());
     }
     let vars = parse_vars(&unquote(&tokens[1]))?;
-    let (op, negated, next) = parse_operator(&tokens, 2)?;
+    let (op, negated, next) = parse_operator(&tokens, 2, base_dir)?;
     let actions_raw = if next < tokens.len() {
         tokens[next..].join(" ")
     } else {
         String::new()
     };
     let mut actions = parse_actions(&actions_raw, paranoia_level)?;
+    let count = vars.iter().all(|v| v.count);
     let cond = RuleCond {
         vars,
         op,
         negated,
         transforms: std::mem::take(&mut actions.transforms),
         match_raw_lower: false,
+        count,
+        capture: actions.capture,
+        setvars: std::mem::take(&mut actions.setvars),
     };
     Ok((cond, actions))
 }
@@ -1474,12 +2464,15 @@ fn parse_secrule(line: &str, paranoia_level: u8) -> Result<(RuleCond, ParsedActi
 fn parse_into(
     text: &str,
     label: &str,
+    base_dir: Option<&Path>,
     paranoia_level: u8,
     stats: &mut LoadStats,
     rules: &mut Vec<Rule>,
     updates: &mut Vec<TargetUpdate>,
 ) {
     let mut pending: Option<Rule> = None;
+    let mut pending_delta: i32 = 0;
+    let mut pending_eval = false;
     let mut dropping = false;
 
     for (lineno, line) in logical_lines(text) {
@@ -1502,12 +2495,59 @@ fn parse_into(
             }
             continue;
         }
-        if !directive.eq_ignore_ascii_case("SecRule") {
-            // ponytail: SecAction-driven TX init is not executed; SecMarker,
-            // SecRuleEngine, SecRuleRemoveById and unknown directives are no-ops.
+        if directive.eq_ignore_ascii_case("SecAction") {
+            let tokens = split_tokens(&line);
+            if tokens.len() < 2 {
+                eprintln!("phylax: {}:{}: skipping SecAction: no actions", label, lineno);
+                stats.skipped += 1;
+                continue;
+            }
+            let raw = tokens[1..].join(" ");
+            match parse_actions(&raw, paranoia_level) {
+                Ok(actions) => {
+                    if actions.skip_pl {
+                        stats.skipped += 1;
+                        continue;
+                    }
+                    let id = actions.id.unwrap_or(0);
+                    let severity = actions.severity.unwrap_or(Severity::Info);
+                    let score = actions
+                        .score_override
+                        .unwrap_or_else(|| severity_score(severity));
+                    let msg = actions
+                        .msg
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or_else(|| format!("SecAction {}", id));
+                    rules.push(Rule {
+                        id,
+                        msg,
+                        severity,
+                        score,
+                        phase: actions.phase,
+                        conds: Vec::new(),
+                        setvars: actions.setvars,
+                        nolog: true,
+                        always: true,
+                        init: actions.phase == 1,
+                        remove_ids: actions.remove_ids,
+                    });
+                    stats.actions += 1;
+                }
+                Err(reason) => {
+                    eprintln!("phylax: {}:{}: skipping SecAction: {}", label, lineno, reason);
+                    stats.skipped += 1;
+                }
+            }
             continue;
         }
-        match parse_secrule(&line, paranoia_level) {
+        if !directive.eq_ignore_ascii_case("SecRule") {
+            // ponytail: SecMarker, SecRuleEngine, SecDefaultAction,
+            // SecComponentSignature, SecRuleRemoveById and unknown directives
+            // are no-ops. skipAfter is a no-op as well: paranoia-level gating
+            // is applied at load time, which makes the marker jumps redundant.
+            continue;
+        }
+        match parse_secrule(&line, paranoia_level, base_dir) {
             Ok((cond, actions)) => {
                 if dropping {
                     if !actions.chain {
@@ -1518,6 +2558,8 @@ fn parse_into(
                 if actions.skip_pl {
                     if pending.is_some() {
                         pending = None;
+                        pending_delta = 0;
+                        pending_eval = false;
                         stats.skipped += 1;
                         dropping = actions.chain;
                         continue;
@@ -1532,17 +2574,22 @@ fn parse_into(
                     if let Some(rule) = pending.as_mut() {
                         rule.conds.push(cond);
                     }
+                    pending_delta += actions.score_override.unwrap_or(0);
                     if !actions.chain {
-                        if let Some(done) = pending.take() {
+                        if let Some(mut done) = pending.take() {
+                            done.score = rule_score(done.severity, pending_delta, pending_eval);
+                            done.init = done.phase == 1 && done.conds.iter().all(|c| c.count);
                             rules.push(done);
                         }
+                        pending_delta = 0;
+                        pending_eval = false;
                     }
                 } else {
                     let id = actions.id.unwrap_or(0);
                     let severity = actions.severity.unwrap_or(Severity::Medium);
-                    let score = actions
-                        .score_override
-                        .unwrap_or_else(|| severity_score(severity));
+                    let delta = actions.score_override.unwrap_or(0);
+                    let anomaly_eval = actions.anomaly_eval;
+                    let score = rule_score(severity, delta, anomaly_eval);
                     let msg = actions
                         .msg
                         .filter(|m| !m.is_empty())
@@ -1554,11 +2601,19 @@ fn parse_into(
                         score,
                         phase: actions.phase,
                         conds: vec![cond],
-                        setvars: actions.setvars,
+                        setvars: Vec::new(),
+                        nolog: actions.nolog,
+                        always: false,
+                        init: false,
+                        remove_ids: actions.remove_ids,
                     };
                     if actions.chain {
                         pending = Some(rule);
+                        pending_delta = delta;
+                        pending_eval = anomaly_eval;
                     } else {
+                        let mut rule = rule;
+                        rule.init = rule.phase == 1 && rule.conds.iter().all(|c| c.count);
                         rules.push(rule);
                     }
                 }
@@ -1567,6 +2622,8 @@ fn parse_into(
                 eprintln!("phylax: {}:{}: skipping rule: {}", label, lineno, reason);
                 stats.skipped += 1;
                 pending = None;
+                pending_delta = 0;
+                pending_eval = false;
                 dropping = false;
             }
         }
@@ -1588,8 +2645,9 @@ mod tests {
         let mut rules = Vec::new();
         let mut stats = LoadStats::default();
         let mut updates = Vec::new();
-        parse_into(text, "<test>", pl, &mut stats, &mut rules, &mut updates);
+        parse_into(text, "<test>", None, pl, &mut stats, &mut rules, &mut updates);
         apply_target_updates(&mut rules, &updates);
+        rules.sort_by_key(|r| r.phase);
         stats.loaded = rules.len();
         (RuleSet { rules }, stats)
     }
@@ -1774,7 +2832,7 @@ SecRule ARGS "@contains sevtest" "id:1047,msg:'setvar num',setvar:'tx.anomaly_sc
 SecRule ARGS
 SecRule ARGS "@rx ([" "id:1050,msg:'bad regex'"
 SecRule ARGS "@contains x" "id:1051,msg:'bad transform',t:notARealTransform"
-SecRule REQUEST_FILENAME "@contains x" "id:1052,msg:'unsupported var'"
+SecRule REMOTE_ADDR "@contains x" "id:1052,msg:'unsupported var'"
 SecRule ARGS "@contains ok" "id:1053,msg:'good'"
 "#;
         let (rs, stats) = load_text(conf, 1);
@@ -2042,5 +3100,97 @@ SecRuleUpdateTargetById 1201 ARGS:hidden
         assert!(rs.inspect(&get("/", "safe=evil")).is_empty());
         assert!(!rs.inspect(&get("/", "bad=evil")).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_stores_groups_in_tx() {
+        let conf = r#"
+SecRule QUERY_STRING "@rx (\w+)=(\w+)" "id:1300,msg:'captured',capture"
+SecRule TX:2 "@eq secret" "id:1301,msg:'capture used'"
+SecRule TX:0 "@eq a=secret" "id:1302,msg:'whole match'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 3, "skipped={}", stats.skipped);
+        let m = rs.inspect(&get("/?a=secret", "a=secret"));
+        assert!(m.iter().any(|x| x.rule_id == 1301));
+        assert!(m.iter().any(|x| x.rule_id == 1302));
+    }
+
+    #[test]
+    fn matched_vars_chain_narrows_the_match() {
+        let conf = r#"
+SecRule ARGS "@contains foo" "id:1310,msg:'first link',chain"
+SecRule MATCHED_VARS "@contains bar" "t:none,setvar:'tx.narrowed=1'"
+SecRule TX:narrowed "@eq 1" "id:1311,msg:'matched vars'"
+SecRule ARGS "@contains foo" "id:1312,msg:'second link',chain"
+SecRule MATCHED_VARS "@contains nomatch" "t:none,setvar:'tx.narrowed=2'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 4, "skipped={}", stats.skipped);
+        let m = rs.inspect(&get("/?x=foobar", "x=foobar"));
+        assert!(m.iter().any(|x| x.rule_id == 1311));
+        // The second chain does not narrow down, so it never fires.
+        let m = rs.inspect(&get("/?x=foobar", "x=foobar"));
+        assert!(!m.iter().any(|x| x.rule_id == 1312));
+    }
+
+    #[test]
+    fn tx_regex_selector_matches_variable_names() {
+        let conf = r#"
+SecRule ARGS "@rx (seed)" "id:1320,msg:'seed',capture,setvar:'tx.rest_1=%{tx.1}'"
+SecRule TX:/^rest_/ "@eq seed" "id:1321,msg:'tx selector'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 2, "skipped={}", stats.skipped);
+        let m = rs.inspect(&get("/?a=seed", "a=seed"));
+        assert!(m.iter().any(|x| x.rule_id == 1321));
+    }
+
+    #[test]
+    fn crs_anomaly_score_drives_the_rule_score() {
+        let conf = r#"
+SecRule ARGS "@contains hit" "id:1330,msg:'scored',severity:'NOTICE',setvar:'tx.inbound_anomaly_score_pl1=+%{tx.critical_anomaly_score}'"
+SecRule ARGS "@contains hit" "id:1331,msg:'evaluation',severity:'CRITICAL',tag:'anomaly-evaluation'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 2, "skipped={}", stats.skipped);
+        let m = rs.inspect(&get("/?q=hit", "q=hit"));
+        let by = |id: u32| m.iter().find(|x| x.rule_id == id).unwrap();
+        assert_eq!(by(1330).score, 5);
+        assert_eq!(by(1331).score, 0);
+    }
+
+    #[test]
+    fn chain_link_setvar_scores_the_rule() {
+        let conf = r#"
+SecRule ARGS "@contains shell" "id:1340,msg:'rce',severity:'NOTICE',chain"
+SecRule MATCHED_VARS "@contains cmd" "t:none,setvar:'tx.inbound_anomaly_score_pl1=+%{tx.critical_anomaly_score}'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 1, "skipped={}", stats.skipped);
+        let m = rs.inspect(&get("/?x=shellcmd", "x=shellcmd"));
+        let hit = m.iter().find(|x| x.rule_id == 1340).unwrap();
+        assert_eq!(hit.score, 5);
+    }
+
+    #[test]
+    fn outbound_rules_see_the_phase_one_initialization() {
+        let conf = r#"
+SecAction "id:900001,phase:1,pass,nolog,setvar:'tx.leak_threshold=4'"
+SecRule TX:LEAK_THRESHOLD "@ge 4" "id:900100,phase:4,msg:'threshold reached',severity:'CRITICAL'"
+"#;
+        let (rs, stats) = load_text(conf, 1);
+        assert_eq!(rs.len(), 2, "skipped={}", stats.skipped);
+        let resp = HttpResponse {
+            version: "HTTP/1.1".to_string(),
+            status: 200,
+            reason: "OK".to_string(),
+            headers: Vec::new(),
+            body: b"hello".to_vec(),
+            body_truncated: false,
+        };
+        let hits = rs.inspect_outbound(&get("/", ""), &resp);
+        assert_eq!(hits.len(), 1, "hits={:?}", hits);
+        assert_eq!(hits[0].rule_id, 900100);
     }
 }

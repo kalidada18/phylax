@@ -155,7 +155,9 @@ impl ResponseOrchestrator {
         if !self.cfg.enabled {
             return false;
         }
-        if !matches!(category, "web_attack" | "ioc" | "sigma") {
+        if !matches!(category, "web_attack" | "ioc" | "sigma")
+            && !(self.cfg.block_on_behavior && category == "behavior")
+        {
             return false;
         }
         let ttl = match severity {

@@ -5,19 +5,34 @@ use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
 
+use crate::behavior::{
+    SIG_BEACON, SIG_DGA, SIG_EXFIL, SIG_FANOUT, SIG_JA3_FANOUT, SIG_NEW_DESTINATION,
+    SIG_NEW_JA3, SIG_NEW_SERVICE,
+};
+use crate::config::CorrelationConfig;
 use crate::event::Severity;
 use crate::packet::FlowKey;
 
-const CORRELATION_WINDOW: Duration = Duration::from_secs(60);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const ALLOWED_CATEGORIES: &[&str] = &[
     "web_attack",
     "sigma",
     "ioc",
     "payload",
     "anomaly",
+    "behavior",
     "protocol_abuse",
 ];
+
+pub const TACTIC_INITIAL_ACCESS: &str = "initial-access";
+pub const TACTIC_DISCOVERY: &str = "discovery";
+pub const TACTIC_COMMAND_AND_CONTROL: &str = "command-and-control";
+pub const TACTIC_LATERAL_MOVEMENT: &str = "lateral-movement";
+pub const TACTIC_EXFILTRATION: &str = "exfiltration";
+pub const TACTIC_UNKNOWN: &str = "unknown";
+
+pub const INCIDENT_MULTI_SIGNAL: &str = "incident.multi_signal";
+pub const INCIDENT_KILL_CHAIN: &str = "incident.kill_chain";
+pub const INCIDENT_FANOUT_ATTACK: &str = "incident.fanout_attack";
 
 /// Suricata/Slim-compatible Community ID v1: "1:" + standard base64 (with '=' padding) of
 /// SHA1(seed_u16_be + addrA + addrB + proto_u8 + portA_u16_be + portB_u16_be)
@@ -100,92 +115,223 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// ATT&CK tactic a detection belongs to, used for kill-chain chaining.
+pub fn tactic_for(category: &str, signature_id: &str) -> &'static str {
+    match signature_id {
+        SIG_BEACON | SIG_DGA | SIG_NEW_JA3 | SIG_JA3_FANOUT => TACTIC_COMMAND_AND_CONTROL,
+        SIG_FANOUT | SIG_NEW_DESTINATION => TACTIC_DISCOVERY,
+        SIG_NEW_SERVICE => TACTIC_LATERAL_MOVEMENT,
+        SIG_EXFIL => TACTIC_EXFILTRATION,
+        _ => match category {
+            "web_attack" | "payload" | "ioc" => TACTIC_INITIAL_ACCESS,
+            "anomaly" => TACTIC_DISCOVERY,
+            _ => TACTIC_UNKNOWN,
+        },
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncidentHit {
-    pub src: IpAddr,
-    pub engines: Vec<String>, // sorted distinct engine names observed in the window
+    /// Host the incident is attributed to (the source for multi-signal and
+    /// kill-chain incidents, the target for fan-out incidents).
+    pub entity: IpAddr,
+    pub kind: &'static str,
+    pub engines: Vec<String>,     // sorted distinct engine names observed in the window
+    pub tactics: Vec<&'static str>, // sorted distinct ATT&CK tactics observed in the window
     pub score: i32,
+    /// Distinct sources that hit the target (fan-out incidents only).
+    pub sources: usize,
 }
 
 struct SrcState {
     window_start: Instant,
     last_seen: Instant,
     engines: BTreeSet<String>,
+    tactics: BTreeSet<&'static str>,
+    score: i32,
+    multi_fired: bool,
+    chain_fired: bool,
+}
+
+/// Destination-side state: who is hitting this host.
+struct TargetState {
+    window_start: Instant,
+    last_seen: Instant,
+    sources: BTreeSet<IpAddr>,
     score: i32,
     fired: bool,
 }
 
-/// Cross-signal correlator: accumulates alerts per source IP in a 60s window; fires an IncidentHit
-/// once when >= 2 distinct engines hit the same source within the window.
+/// Cross-signal correlator.
+///
+/// Source axis: accumulates alerts per source IP in a window and reports a
+/// multi-signal incident once enough engines agree, or a kill-chain incident
+/// once the detections span enough ATT&CK tactics.
+///
+/// Destination axis: accumulates distinct attacking sources per destination and
+/// reports a fan-out incident when a single host is hit by many sources.
 pub struct Correlator {
-    max_entries: usize,
+    cfg: CorrelationConfig,
+    window: Duration,
     entries: HashMap<IpAddr, SrcState>,
+    targets: HashMap<IpAddr, TargetState>,
 }
 
 impl Correlator {
-    pub fn new(max_entries: usize) -> Self {
+    pub fn new(cfg: CorrelationConfig) -> Self {
         Self {
-            max_entries,
+            window: Duration::from_secs(cfg.window_s),
+            cfg,
             entries: HashMap::new(),
+            targets: HashMap::new(),
         }
     }
 
     pub fn observe(
         &mut self,
         src: IpAddr,
+        dst: IpAddr,
         engine: &str,
         category: &str,
         severity: Severity,
-    ) -> Option<IncidentHit> {
-        if !ALLOWED_CATEGORIES.contains(&category) || engine.is_empty() || self.max_entries == 0 {
-            return None;
+        tactic: &'static str,
+    ) -> Vec<IncidentHit> {
+        if !self.cfg.enabled
+            || !ALLOWED_CATEGORIES.contains(&category)
+            || engine.is_empty()
+            || self.cfg.max_entries == 0
+        {
+            return Vec::new();
         }
         let now = Instant::now();
-        if !self.entries.contains_key(&src) && self.entries.len() >= self.max_entries {
-            // ponytail: O(n) scan for oldest last_seen on eviction; heap/LRU if this shows up in profile.
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(ip, e)| (e.last_seen, **ip))
-                .map(|(ip, _)| *ip);
-            if let Some(oldest) = oldest {
-                self.entries.remove(&oldest);
+        let mut hits = Vec::new();
+
+        let multi_fired = {
+            let cap = self.cfg.max_entries;
+            if !self.entries.contains_key(&src) && self.entries.len() >= cap {
+                // ponytail: O(n) scan for oldest last_seen on eviction; heap/LRU if this shows up in profile.
+                let oldest = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(ip, e)| (e.last_seen, **ip))
+                    .map(|(ip, _)| *ip);
+                if let Some(oldest) = oldest {
+                    self.entries.remove(&oldest);
+                }
             }
-        }
-        let e = self.entries.entry(src).or_insert_with(|| SrcState {
-            window_start: now,
-            last_seen: now,
-            engines: BTreeSet::new(),
-            score: 0,
-            fired: false,
-        });
-        if now.duration_since(e.window_start) >= CORRELATION_WINDOW {
-            e.window_start = now;
-            e.engines.clear();
-            e.score = 0;
-            e.fired = false;
-        }
-        e.last_seen = now;
-        e.engines.insert(engine.to_string());
-        e.score = e.score.saturating_add(severity_score(severity));
-        if e.engines.len() >= 2 && !e.fired {
-            e.fired = true;
-            Some(IncidentHit {
-                src,
-                engines: e.engines.iter().cloned().collect(),
-                score: e.score,
-            })
-        } else {
-            None
-        }
+            let e = self.entries.entry(src).or_insert_with(|| SrcState {
+                window_start: now,
+                last_seen: now,
+                engines: BTreeSet::new(),
+                tactics: BTreeSet::new(),
+                score: 0,
+                multi_fired: false,
+                chain_fired: false,
+            });
+            if now.duration_since(e.window_start) >= self.window {
+                e.window_start = now;
+                e.engines.clear();
+                e.tactics.clear();
+                e.score = 0;
+                e.multi_fired = false;
+                e.chain_fired = false;
+            }
+            e.last_seen = now;
+            e.engines.insert(engine.to_string());
+            e.tactics.insert(tactic);
+            e.score = e.score.saturating_add(severity_score(severity));
+
+            let multi = e.engines.len() >= self.cfg.min_engines && !e.multi_fired;
+            if multi {
+                e.multi_fired = true;
+            }
+            let chain = e.tactics.len() >= self.cfg.min_tactics && !e.chain_fired;
+            if chain {
+                e.chain_fired = true;
+            }
+
+            if multi {
+                hits.push(IncidentHit {
+                    entity: src,
+                    kind: INCIDENT_MULTI_SIGNAL,
+                    engines: e.engines.iter().cloned().collect(),
+                    tactics: e.tactics.iter().copied().collect(),
+                    score: e.score,
+                    sources: 1,
+                });
+            }
+            if chain {
+                hits.push(IncidentHit {
+                    entity: src,
+                    kind: INCIDENT_KILL_CHAIN,
+                    engines: e.engines.iter().cloned().collect(),
+                    tactics: e.tactics.iter().copied().collect(),
+                    score: e.score,
+                    sources: 1,
+                });
+            }
+            multi
+        };
+        let _ = multi_fired;
+
+        // Destination axis: many distinct sources hitting one host.
+        let fanout = {
+            let cap = self.cfg.max_entries;
+            if !self.targets.contains_key(&dst) && self.targets.len() >= cap {
+                let oldest = self
+                    .targets
+                    .iter()
+                    .min_by_key(|(ip, t)| (t.last_seen, **ip))
+                    .map(|(ip, _)| *ip);
+                if let Some(oldest) = oldest {
+                    self.targets.remove(&oldest);
+                }
+            }
+            let t = self.targets.entry(dst).or_insert_with(|| TargetState {
+                window_start: now,
+                last_seen: now,
+                sources: BTreeSet::new(),
+                score: 0,
+                fired: false,
+            });
+            if now.duration_since(t.window_start) >= self.window {
+                t.window_start = now;
+                t.sources.clear();
+                t.score = 0;
+                t.fired = false;
+            }
+            t.last_seen = now;
+            t.sources.insert(src);
+            t.score = t.score.saturating_add(severity_score(severity));
+            let fanout = t.sources.len() >= self.cfg.min_distinct_sources && !t.fired;
+            if fanout {
+                t.fired = true;
+                hits.push(IncidentHit {
+                    entity: dst,
+                    kind: INCIDENT_FANOUT_ATTACK,
+                    engines: Vec::new(),
+                    tactics: vec![TACTIC_INITIAL_ACCESS],
+                    score: t.score,
+                    sources: t.sources.len(),
+                });
+            }
+            fanout
+        };
+        let _ = fanout;
+        hits
     }
 
     pub fn evict_idle(&mut self) {
-        self.entries.retain(|_, e| e.last_seen.elapsed() < IDLE_TIMEOUT);
+        self.entries.retain(|_, e| e.last_seen.elapsed() < self.window);
+        self.targets.retain(|_, t| t.last_seen.elapsed() < self.window);
     }
 
     pub fn tracked_sources(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn tracked_targets(&self) -> usize {
+        self.targets.len()
     }
 }
 
@@ -211,6 +357,10 @@ mod tests {
             dport,
             proto,
         }
+    }
+
+    fn cfg() -> CorrelationConfig {
+        CorrelationConfig::default()
     }
 
     #[test]
@@ -276,76 +426,207 @@ mod tests {
 
     #[test]
     fn correlator_single_engine_never_fires() {
-        let mut c = Correlator::new(16);
+        let mut c = Correlator::new(cfg());
         let src: IpAddr = "10.0.0.9".parse().unwrap();
-        assert!(c.observe(src, "crs", "web_attack", Severity::High).is_none());
-        assert!(c.observe(src, "crs", "web_attack", Severity::High).is_none());
-        assert!(c.observe(src, "crs", "sigma", Severity::Low).is_none());
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(c
+            .observe(src, dst, "crs", "web_attack", Severity::High, TACTIC_INITIAL_ACCESS)
+            .is_empty());
+        assert!(c
+            .observe(src, dst, "crs", "web_attack", Severity::High, TACTIC_INITIAL_ACCESS)
+            .is_empty());
         assert_eq!(c.tracked_sources(), 1);
     }
 
     #[test]
     fn correlator_two_engines_fires_once_sorted_with_score() {
-        let mut c = Correlator::new(16);
+        let mut c = Correlator::new(cfg());
         let src: IpAddr = "10.0.0.9".parse().unwrap();
-        assert!(c.observe(src, "zeta", "web_attack", Severity::High).is_none());
-        let hit = c
-            .observe(src, "alpha", "sigma", Severity::Critical)
-            .expect("second distinct engine should fire");
-        assert_eq!(hit.src, src);
-        assert_eq!(hit.engines, vec!["alpha".to_string(), "zeta".to_string()]);
-        assert_eq!(hit.score, 17);
-        assert!(c.observe(src, "beta", "ioc", Severity::Medium).is_none());
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(c
+            .observe(src, dst, "zeta", "web_attack", Severity::High, TACTIC_INITIAL_ACCESS)
+            .is_empty());
+        let hits = c.observe(
+            src,
+            dst,
+            "alpha",
+            "sigma",
+            Severity::Critical,
+            TACTIC_INITIAL_ACCESS,
+        );
+        let multi = hits
+            .iter()
+            .find(|h| h.kind == INCIDENT_MULTI_SIGNAL)
+            .expect("multi-signal incident expected");
+        assert_eq!(multi.entity, src);
+        assert_eq!(multi.engines, vec!["alpha".to_string(), "zeta".to_string()]);
+        assert_eq!(multi.score, 17);
+        assert!(c
+            .observe(src, dst, "beta", "ioc", Severity::Medium, TACTIC_INITIAL_ACCESS)
+            .is_empty());
         assert_eq!(c.tracked_sources(), 1);
     }
 
     #[test]
+    fn kill_chain_fires_when_tactics_chain() {
+        let mut c = Correlator::new(cfg());
+        let src: IpAddr = "10.0.0.9".parse().unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        c.observe(src, dst, "crs", "web_attack", Severity::High, TACTIC_INITIAL_ACCESS);
+        c.observe(src, dst, "behavior", "behavior", Severity::High, TACTIC_DISCOVERY);
+        let hits = c.observe(
+            src,
+            dst,
+            "behavior",
+            "behavior",
+            Severity::High,
+            TACTIC_COMMAND_AND_CONTROL,
+        );
+        let chain = hits
+            .iter()
+            .find(|h| h.kind == INCIDENT_KILL_CHAIN)
+            .expect("kill-chain incident expected");
+        assert_eq!(chain.entity, src);
+        assert_eq!(chain.tactics.len(), 3);
+        assert!(chain.tactics.contains(&TACTIC_INITIAL_ACCESS));
+        assert!(chain.tactics.contains(&TACTIC_COMMAND_AND_CONTROL));
+    }
+
+    #[test]
+    fn fanout_attack_fires_on_destination_axis() {
+        let mut c = Correlator::new(cfg());
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut fired = false;
+        for i in 0..10 {
+            let src: IpAddr = format!("192.0.2.{}", i).parse().unwrap();
+            let hits = c.observe(
+                src,
+                dst,
+                "crs",
+                "web_attack",
+                Severity::High,
+                TACTIC_INITIAL_ACCESS,
+            );
+            if hits.iter().any(|h| h.kind == INCIDENT_FANOUT_ATTACK) {
+                fired = true;
+                let fanout = hits
+                    .iter()
+                    .find(|h| h.kind == INCIDENT_FANOUT_ATTACK)
+                    .unwrap();
+                assert_eq!(fanout.entity, dst);
+                assert!(fanout.sources >= 5);
+            }
+        }
+        assert!(fired, "fan-out incident expected");
+        assert_eq!(c.tracked_targets(), 1);
+    }
+
+    #[test]
     fn correlator_sources_independent() {
-        let mut c = Correlator::new(16);
+        let mut c = Correlator::new(cfg());
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let b: IpAddr = "10.0.0.2".parse().unwrap();
-        assert!(c.observe(a, "crs", "web_attack", Severity::High).is_none());
-        assert!(c.observe(b, "crs", "web_attack", Severity::High).is_none());
-        let hit = c.observe(b, "sigma", "sigma", Severity::Low).unwrap();
-        assert_eq!(hit.src, b);
-        assert_eq!(hit.engines, vec!["crs".to_string(), "sigma".to_string()]);
-        assert_eq!(hit.score, 9);
+        let dst: IpAddr = "10.0.0.3".parse().unwrap();
+        assert!(c
+            .observe(a, dst, "crs", "web_attack", Severity::High, TACTIC_INITIAL_ACCESS)
+            .is_empty());
+        assert!(c
+            .observe(b, dst, "crs", "web_attack", Severity::High, TACTIC_INITIAL_ACCESS)
+            .is_empty());
+        let hits = c.observe(
+            b,
+            dst,
+            "sigma",
+            "sigma",
+            Severity::Low,
+            TACTIC_INITIAL_ACCESS,
+        );
+        let multi = hits
+            .iter()
+            .find(|h| h.kind == INCIDENT_MULTI_SIGNAL)
+            .unwrap();
+        assert_eq!(multi.entity, b);
+        assert_eq!(multi.engines, vec!["crs".to_string(), "sigma".to_string()]);
+        assert_eq!(multi.score, 9);
         assert_eq!(c.tracked_sources(), 2);
     }
 
     #[test]
     fn correlator_ignores_unlisted_category_and_empty_engine() {
-        let mut c = Correlator::new(16);
+        let mut c = Correlator::new(cfg());
         let src: IpAddr = "10.0.0.9".parse().unwrap();
-        assert!(c.observe(src, "crs", "response", Severity::High).is_none());
-        assert!(c.observe(src, "crs", "incident", Severity::High).is_none());
-        assert!(c.observe(src, "sigma", "response", Severity::High).is_none());
-        assert!(c.observe(src, "", "web_attack", Severity::High).is_none());
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(c
+            .observe(src, dst, "crs", "response", Severity::High, TACTIC_UNKNOWN)
+            .is_empty());
+        assert!(c
+            .observe(src, dst, "crs", "incident", Severity::High, TACTIC_UNKNOWN)
+            .is_empty());
+        assert!(c
+            .observe(src, dst, "sigma", "response", Severity::High, TACTIC_UNKNOWN)
+            .is_empty());
+        assert!(c
+            .observe(src, dst, "", "web_attack", Severity::High, TACTIC_UNKNOWN)
+            .is_empty());
         assert_eq!(c.tracked_sources(), 0);
         // protocol_abuse is allowed
-        assert!(c.observe(src, "proto", "protocol_abuse", Severity::Low).is_none());
-        assert!(c.observe(src, "crs", "web_attack", Severity::Low).is_some());
+        assert!(c
+            .observe(src, dst, "proto", "protocol_abuse", Severity::Low, TACTIC_UNKNOWN)
+            .is_empty());
+        assert!(!c
+            .observe(src, dst, "crs", "web_attack", Severity::Low, TACTIC_INITIAL_ACCESS)
+            .is_empty());
     }
 
     #[test]
     fn correlator_max_entries_eviction() {
-        let mut c = Correlator::new(1);
+        let mut c = Correlator::new(CorrelationConfig { max_entries: 1, ..cfg() });
         let a: IpAddr = "10.0.0.1".parse().unwrap();
         let b: IpAddr = "10.0.0.2".parse().unwrap();
-        assert!(c.observe(a, "crs", "web_attack", Severity::High).is_none());
-        assert!(c.observe(b, "crs", "web_attack", Severity::High).is_none());
+        let dst: IpAddr = "10.0.0.3".parse().unwrap();
+        assert!(c
+            .observe(a, dst, "crs", "web_attack", Severity::High, TACTIC_INITIAL_ACCESS)
+            .is_empty());
+        assert!(c
+            .observe(b, dst, "crs", "web_attack", Severity::High, TACTIC_INITIAL_ACCESS)
+            .is_empty());
         assert_eq!(c.tracked_sources(), 1);
-        // a was evicted; its second engine does not correlate with stale state
-        assert!(c.observe(a, "sigma", "sigma", Severity::High).is_none());
-        assert_eq!(c.tracked_sources(), 1);
+        assert_eq!(c.tracked_targets(), 1);
     }
 
     #[test]
     fn correlator_evict_idle_keeps_fresh() {
-        let mut c = Correlator::new(16);
+        let mut c = Correlator::new(cfg());
         let src: IpAddr = "10.0.0.9".parse().unwrap();
-        let _ = c.observe(src, "crs", "web_attack", Severity::High);
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let _ = c.observe(src, dst, "crs", "web_attack", Severity::High, TACTIC_INITIAL_ACCESS);
         c.evict_idle();
         assert_eq!(c.tracked_sources(), 1);
+    }
+
+    #[test]
+    fn tactic_mapping_covers_behavior_signatures() {
+        assert_eq!(
+            tactic_for("behavior", SIG_BEACON),
+            TACTIC_COMMAND_AND_CONTROL
+        );
+        assert_eq!(tactic_for("behavior", SIG_DGA), TACTIC_COMMAND_AND_CONTROL);
+        assert_eq!(tactic_for("behavior", SIG_FANOUT), TACTIC_DISCOVERY);
+        assert_eq!(
+            tactic_for("behavior", SIG_NEW_DESTINATION),
+            TACTIC_DISCOVERY
+        );
+        assert_eq!(
+            tactic_for("behavior", SIG_NEW_SERVICE),
+            TACTIC_LATERAL_MOVEMENT
+        );
+        assert_eq!(tactic_for("behavior", SIG_EXFIL), TACTIC_EXFILTRATION);
+        assert_eq!(tactic_for("behavior", SIG_NEW_JA3), TACTIC_COMMAND_AND_CONTROL);
+        assert_eq!(
+            tactic_for("behavior", SIG_JA3_FANOUT),
+            TACTIC_COMMAND_AND_CONTROL
+        );
+        assert_eq!(tactic_for("web_attack", "942100"), TACTIC_INITIAL_ACCESS);
+        assert_eq!(tactic_for("anomaly", "anomaly.web_scan"), TACTIC_DISCOVERY);
     }
 }

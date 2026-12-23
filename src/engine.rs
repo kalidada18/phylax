@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::config::CrsConfig;
 use crate::event::Severity;
 use crate::http::{HttpRequest, HttpResponse};
-use crate::rules::RuleSet;
+use crate::rules::{LoadStats, RuleSet};
 
 const DEFAULT_THRESHOLD: i32 = 5;
 const DEFAULT_OUTBOUND_THRESHOLD: i32 = 4;
@@ -51,6 +51,8 @@ pub(crate) struct Target {
 pub struct WebEngine {
     rules: RuleSet,
     shadow: Option<RuleSet>,
+    stats: LoadStats,
+    shadow_stats: Option<LoadStats>,
     threshold: i32,
     outbound_threshold: i32,
     paranoia_level: u8,
@@ -65,9 +67,17 @@ impl WebEngine {
     }
 
     pub fn with_threshold(threshold: i32) -> Self {
+        let rules = RuleSet::builtin();
+        let stats = LoadStats {
+            loaded: rules.len(),
+            skipped: 0,
+            actions: 0,
+        };
         WebEngine {
-            rules: RuleSet::builtin(),
+            rules,
             shadow: None,
+            stats,
+            shadow_stats: None,
             threshold,
             outbound_threshold: DEFAULT_OUTBOUND_THRESHOLD,
             paranoia_level: 1,
@@ -86,8 +96,14 @@ impl WebEngine {
         let threshold = cfg.inbound_threshold;
         let outbound_threshold = cfg.outbound_threshold;
 
-        let rules = if cfg.rule_pack.trim().is_empty() {
-            RuleSet::builtin()
+        let (rules, stats) = if cfg.rule_pack.trim().is_empty() {
+            let rs = RuleSet::builtin();
+            let st = LoadStats {
+                loaded: rs.len(),
+                skipped: 0,
+                actions: 0,
+            };
+            (rs, st)
         } else {
             let (rs, stats) = RuleSet::load_path(Path::new(&cfg.rule_pack), paranoia_level)?;
             if stats.skipped > 0 {
@@ -96,11 +112,11 @@ impl WebEngine {
                     stats.loaded, stats.skipped
                 );
             }
-            rs
+            (rs, stats)
         };
 
-        let shadow = if cfg.shadow_pack.trim().is_empty() {
-            None
+        let (shadow, shadow_stats) = if cfg.shadow_pack.trim().is_empty() {
+            (None, None)
         } else {
             let (rs, stats) = RuleSet::load_path(Path::new(&cfg.shadow_pack), paranoia_level)?;
             if stats.skipped > 0 {
@@ -109,12 +125,14 @@ impl WebEngine {
                     stats.loaded, stats.skipped
                 );
             }
-            Some(rs)
+            (Some(rs), Some(stats))
         };
 
         Ok(WebEngine {
             rules,
             shadow,
+            stats,
+            shadow_stats,
             threshold,
             outbound_threshold,
             paranoia_level,
@@ -196,6 +214,18 @@ impl WebEngine {
         self.rules.len()
     }
 
+    pub fn load_stats(&self) -> &LoadStats {
+        &self.stats
+    }
+
+    pub fn shadow_load_stats(&self) -> Option<&LoadStats> {
+        self.shadow_stats.as_ref()
+    }
+
+    pub fn shadow_rule_count(&self) -> usize {
+        self.shadow.as_ref().map(|s| s.len()).unwrap_or(0)
+    }
+
     pub fn suppressed_count(&self) -> u64 {
         self.suppressed.load(Ordering::Relaxed)
     }
@@ -210,6 +240,10 @@ pub(crate) fn build_targets(req: &HttpRequest) -> Vec<Target> {
     let mut seen = HashSet::new();
 
     push_target(&mut out, &mut seen, "REQUEST_URI", None, req.uri.clone());
+    push_target(&mut out, &mut seen, "REQUEST_URI_RAW", None, req.uri.clone());
+    push_target(&mut out, &mut seen, "REQUEST_PATH", None, req.path.clone());
+    push_target(&mut out, &mut seen, "QUERY_STRING", None, req.query.clone());
+    push_target(&mut out, &mut seen, "REQUEST_PROTOCOL", None, req.version.clone());
     push_target(
         &mut out,
         &mut seen,
@@ -220,12 +254,26 @@ pub(crate) fn build_targets(req: &HttpRequest) -> Vec<Target> {
     let request_line = format!("{} {} {}", req.method, req.uri, req.version);
     push_target(&mut out, &mut seen, "REQUEST_LINE", None, request_line);
 
+    // ModSecurity: REQUEST_FILENAME is the path portion of the URI
+    // ("/dir/index.php"), REQUEST_BASENAME the last segment with its
+    // extension ("index.php"). The CRS matches restricted file paths and
+    // restricted extensions against them.
+    let filename = req.path.clone();
+    push_target(&mut out, &mut seen, "REQUEST_FILENAME", None, filename);
+    let basename = filename
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    push_target(&mut out, &mut seen, "REQUEST_BASENAME", None, basename);
+
     let query = req.query.strip_prefix('?').unwrap_or(req.query.as_str());
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let key = url_decode(k);
         // Key targets carry no param name so ARGS:<name> selectors only hit values.
         push_target(&mut out, &mut seen, "ARGS", None, key.clone());
+        push_target(&mut out, &mut seen, "ARGS_NAMES", None, key.clone());
         push_target(&mut out, &mut seen, "ARGS", Some(key), url_decode(v));
     }
 
@@ -237,19 +285,94 @@ pub(crate) fn build_targets(req: &HttpRequest) -> Vec<Target> {
             Some(name.clone()),
             value.clone(),
         );
+        push_target(
+            &mut out,
+            &mut seen,
+            "REQUEST_HEADERS_NAMES",
+            None,
+            name.clone(),
+        );
     }
 
     if !req.body.is_empty() {
         let body = String::from_utf8_lossy(&req.body).into_owned();
-        push_target(&mut out, &mut seen, "REQUEST_BODY", None, body);
+        push_target(&mut out, &mut seen, "REQUEST_BODY", None, body.clone());
+        push_target(
+            &mut out,
+            &mut seen,
+            "REQUEST_BODY_LENGTH",
+            None,
+            req.body.len().to_string(),
+        );
+        push_target(
+            &mut out,
+            &mut seen,
+            "REQBODY_PROCESSOR",
+            None,
+            body_processor(req, &body).to_string(),
+        );
+        if is_xml_body(req, &body) {
+            for (xpath, value) in crate::rules::xml_targets(&body) {
+                push_target(&mut out, &mut seen, "XML", Some(xpath), value);
+            }
+        }
     }
 
     // Body-derived targets: form/JSON ARGS, REQUEST_COOKIES, multipart FILES.
     for f in crate::body::extract_fields(req) {
-        push_target(&mut out, &mut seen, f.label, f.name, f.raw);
+        let label = f.label;
+        let name = f.name.clone();
+        let raw = f.raw;
+        push_target(&mut out, &mut seen, label, f.name, raw.clone());
+        match label {
+            "REQUEST_COOKIES" => {
+                if let Some(n) = name {
+                    push_target(&mut out, &mut seen, "REQUEST_COOKIES_NAMES", None, n);
+                }
+            }
+            "FILES" => {
+                push_target(&mut out, &mut seen, "FILES_NAMES", None, raw);
+            }
+            _ => {}
+        }
     }
 
     out
+}
+
+/// True when the request body should be inspected as XML.
+fn is_xml_body(req: &HttpRequest, body: &str) -> bool {
+    if body.trim_start().starts_with('<') {
+        return true;
+    }
+    req.headers
+        .iter()
+        .any(|(n, v)| n.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("xml"))
+}
+
+/// ModSecurity's `REQBODY_PROCESSOR`: how the request body is decoded.
+fn body_processor(req: &HttpRequest, body: &str) -> &'static str {
+    let ctype = req
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ctype.contains("multipart/form-data") {
+        "MULTIPART"
+    } else if ctype.contains("application/json") || ctype.contains("text/json") {
+        "JSON"
+    } else if ctype.contains("xml") {
+        "XML"
+    } else if ctype.contains("application/x-www-form-urlencoded") {
+        "URLENCODED"
+    } else if body.trim_start().starts_with('{') || body.trim_start().starts_with('[') {
+        "JSON"
+    } else if body.trim_start().starts_with('<') {
+        "XML"
+    } else {
+        "UNDEF"
+    }
 }
 
 pub(crate) fn build_response_targets(resp: &HttpResponse) -> Vec<Target> {

@@ -11,6 +11,8 @@ pub struct Config {
     pub web: WebConfig,
     pub response: ResponseConfig,
     pub anomaly: AnomalyConfig,
+    pub behavior: BehaviorConfig,
+    pub correlation: CorrelationConfig,
     pub yara: YaraConfig,
     pub admin: AdminConfig,
     pub ioc: IocConfig,
@@ -125,6 +127,8 @@ pub struct ResponseConfig {
     pub max_block_ttl_s: u64,
     pub max_active_blocks: usize,
     pub never_block_cidrs: Vec<String>,
+    /// Allow behavioral detections (beaconing, exfiltration, ...) to trigger a block.
+    pub block_on_behavior: bool,
 }
 
 impl Default for ResponseConfig {
@@ -137,6 +141,7 @@ impl Default for ResponseConfig {
             max_block_ttl_s: 86_400,
             max_active_blocks: 10_000,
             never_block_cidrs: Vec::new(),
+            block_on_behavior: false,
         }
     }
 }
@@ -165,10 +170,135 @@ impl Default for AnomalyConfig {
     }
 }
 
+/// Cross-engine incident correlation: multi-signal, kill-chain and fan-out.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct YaraConfig {
+pub struct CorrelationConfig {
     pub enabled: bool,
+    /// Sliding window in which signals are accumulated.
+    pub window_s: u64,
+    /// Distinct engines on one host before a multi-signal incident fires.
+    pub min_engines: usize,
+    /// Distinct ATT&CK tactics on one host before a kill-chain incident fires.
+    pub min_tactics: usize,
+    /// Distinct sources on one destination before a fan-out incident fires.
+    pub min_distinct_sources: usize,
+    /// Cap on tracked hosts (sources and destinations).
+    pub max_entries: usize,
+}
+
+impl Default for CorrelationConfig {
+    fn default() -> Self {
+        CorrelationConfig {
+            enabled: true,
+            window_s: 60,
+            min_engines: 2,
+            min_tactics: 3,
+            min_distinct_sources: 5,
+            max_entries: 50_000,
+        }
+    }
+}
+
+/// Behavioral NDR layer: entity profiles, rarity, beaconing and egress baselines.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BehaviorConfig {
+    pub enabled: bool,
+    /// Cap on tracked source hosts.
+    pub max_entities: usize,
+    /// Cap on tracked (source, destination) pairs.
+    pub max_pairs: usize,
+    /// Cap on remembered destinations per host.
+    pub max_peers_per_entity: usize,
+    /// Cap on remembered (peer, port) services per host.
+    pub max_services_per_entity: usize,
+    /// Cap on remembered TLS fingerprints per host.
+    pub max_ja3_per_entity: usize,
+    /// Cap on globally tracked TLS fingerprints.
+    pub max_ja3_fingerprints: usize,
+    /// Cap on servers remembered per TLS fingerprint.
+    pub max_servers_per_ja3: usize,
+    /// Window for recon fan-out and rarity rate limiting.
+    pub fanout_window_s: u64,
+    /// Distinct destinations inside the window that indicate recon.
+    pub fanout_min_peers: usize,
+    /// Prior peers required before a new destination is notable.
+    pub rarity_min_peers: usize,
+    /// Prior services required before a new service is notable.
+    pub rarity_min_services: usize,
+    /// Rarity alerts allowed per host per window.
+    pub rarity_alerts_per_window: u32,
+    /// Connections to one peer before periodicity is evaluated.
+    pub beacon_min_conns: u32,
+    /// Inter-arrival samples required before periodicity is evaluated.
+    pub beacon_min_intervals: u32,
+    /// Maximum coefficient of variation (jitter) for beaconing.
+    pub beacon_max_cv: f64,
+    /// Shortest plausible beacon interval.
+    pub beacon_min_interval_ms: u64,
+    /// Longest plausible beacon interval.
+    pub beacon_max_interval_ms: u64,
+    /// Egress samples required before an exfiltration verdict.
+    pub exfil_min_samples: u64,
+    /// z-score required to flag an egress volume spike.
+    pub exfil_z_threshold: f64,
+    /// Smallest transfer that may be flagged as exfiltration.
+    pub exfil_min_bytes: u64,
+    /// Shortest first label considered for DGA analysis.
+    pub dga_min_label_len: usize,
+    /// Shannon entropy required for a DGA verdict.
+    pub dga_entropy_threshold: f64,
+    /// Digit ratio required for a DGA verdict.
+    pub dga_min_digit_ratio: f64,
+    /// Consonant ratio required for a DGA verdict.
+    pub dga_min_consonant_ratio: f64,
+    /// Servers reached by one fingerprint before it is flagged.
+    pub ja3_fanout_min_servers: usize,
+    /// Risk points lost per minute of inactivity.
+    pub risk_decay_per_min: f64,
+    /// Host risk score that raises an entity risk alert.
+    pub risk_alert_threshold: f64,
+}
+
+impl Default for BehaviorConfig {
+    fn default() -> Self {
+        BehaviorConfig {
+            enabled: true,
+            max_entities: 50_000,
+            max_pairs: 100_000,
+            max_peers_per_entity: 512,
+            max_services_per_entity: 1_024,
+            max_ja3_per_entity: 64,
+            max_ja3_fingerprints: 4_096,
+            max_servers_per_ja3: 512,
+            fanout_window_s: 60,
+            fanout_min_peers: 25,
+            rarity_min_peers: 20,
+            rarity_min_services: 50,
+            rarity_alerts_per_window: 3,
+            beacon_min_conns: 8,
+            beacon_min_intervals: 6,
+            beacon_max_cv: 0.2,
+            beacon_min_interval_ms: 5_000,
+            beacon_max_interval_ms: 86_400_000,
+            exfil_min_samples: 20,
+            exfil_z_threshold: 4.0,
+            exfil_min_bytes: 1_048_576,
+            dga_min_label_len: 12,
+            dga_entropy_threshold: 3.5,
+            dga_min_digit_ratio: 0.3,
+            dga_min_consonant_ratio: 0.7,
+            ja3_fanout_min_servers: 20,
+            risk_decay_per_min: 0.05,
+            risk_alert_threshold: 60.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct YaraConfig {    pub enabled: bool,
     pub mode: String,
     pub rules_dir: String,
     pub max_scan_bytes: usize,
@@ -308,6 +438,47 @@ impl Config {
         }
         if self.anomaly.sample_every_n_flows == 0 {
             errors.push("anomaly.sample_every_n_flows must be >= 1".to_string());
+        }
+        if self.behavior.max_entities == 0 {
+            errors.push("behavior.max_entities must be >= 1".to_string());
+        }
+        if self.behavior.max_pairs == 0 {
+            errors.push("behavior.max_pairs must be >= 1".to_string());
+        }
+        if self.behavior.max_peers_per_entity == 0 {
+            errors.push("behavior.max_peers_per_entity must be >= 1".to_string());
+        }
+        if self.behavior.beacon_max_cv <= 0.0 {
+            errors.push("behavior.beacon_max_cv must be > 0".to_string());
+        }
+        if self.behavior.beacon_min_interval_ms >= self.behavior.beacon_max_interval_ms {
+            errors.push(
+                "behavior.beacon_min_interval_ms must be < beacon_max_interval_ms".to_string(),
+            );
+        }
+        if self.behavior.exfil_z_threshold <= 0.0 {
+            errors.push("behavior.exfil_z_threshold must be > 0".to_string());
+        }
+        if self.behavior.dga_entropy_threshold <= 0.0 {
+            errors.push("behavior.dga_entropy_threshold must be > 0".to_string());
+        }
+        if self.behavior.risk_alert_threshold <= 0.0 {
+            errors.push("behavior.risk_alert_threshold must be > 0".to_string());
+        }
+        if self.correlation.window_s == 0 {
+            errors.push("correlation.window_s must be >= 1".to_string());
+        }
+        if self.correlation.min_engines == 0 {
+            errors.push("correlation.min_engines must be >= 1".to_string());
+        }
+        if self.correlation.min_tactics == 0 {
+            errors.push("correlation.min_tactics must be >= 1".to_string());
+        }
+        if self.correlation.min_distinct_sources < 2 {
+            errors.push("correlation.min_distinct_sources must be >= 2".to_string());
+        }
+        if self.correlation.max_entries == 0 {
+            errors.push("correlation.max_entries must be >= 1".to_string());
         }
         if self.admin.enabled && self.admin.listen.parse::<std::net::SocketAddr>().is_err() {
             errors.push("admin.listen must be a valid socket address".to_string());

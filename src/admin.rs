@@ -21,12 +21,15 @@ pub struct Counters {
     yara_hits: AtomicU64,
     yara_skips: AtomicU64,
     anomaly_hits: AtomicU64,
+    behavior_hits: AtomicU64,
     rule_reloads: AtomicU64,
     ring_drops: AtomicU64,
     incidents: AtomicU64,
     event_drops: AtomicU64,
     ioc_entries: AtomicU64,
     active_blocks: AtomicU64,
+    behavior_entities: AtomicU64,
+    behavior_pairs: AtomicU64,
 }
 
 impl Counters {
@@ -79,6 +82,15 @@ impl Counters {
     }
     pub fn inc_anomaly_hits(&self) {
         Self::bump(&self.anomaly_hits);
+    }
+    pub fn inc_behavior_hits(&self) {
+        Self::bump(&self.behavior_hits);
+    }
+    pub fn set_behavior_entities(&self, n: u64) {
+        self.behavior_entities.store(n, Ordering::Relaxed);
+    }
+    pub fn set_behavior_pairs(&self, n: u64) {
+        self.behavior_pairs.store(n, Ordering::Relaxed);
     }
     pub fn inc_rule_reloads(&self) {
         Self::bump(&self.rule_reloads);
@@ -134,6 +146,7 @@ impl Counters {
         m("phylax_yara_hits_total", "YARA rule hits", "counter", self.yara_hits.load(r));
         m("phylax_yara_skips_total", "YARA scans skipped", "counter", self.yara_skips.load(r));
         m("phylax_anomaly_hits_total", "Anomaly alerts", "counter", self.anomaly_hits.load(r));
+        m("phylax_behavior_hits_total", "Behavioral NDR detections", "counter", self.behavior_hits.load(r));
         m("phylax_rule_reloads_total", "Rule reloads", "counter", self.rule_reloads.load(r));
         m("phylax_ring_drops_total", "Capture ring drops", "counter", self.ring_drops.load(r));
         m("phylax_incidents_total", "Incidents recorded", "counter", self.incidents.load(r));
@@ -141,6 +154,8 @@ impl Counters {
         m("phylax_ioc_entries", "Current IOC entries", "gauge", self.ioc_entries.load(r));
         m("phylax_active_blocks", "Current active blocks", "gauge", self.active_blocks.load(r));
         m("phylax_stored_flows", "Current stored flows", "gauge", self.stored_flows.load(r));
+        m("phylax_behavior_entities", "Tracked behavioral entities", "gauge", self.behavior_entities.load(r));
+        m("phylax_behavior_pairs", "Tracked behavioral pairs", "gauge", self.behavior_pairs.load(r));
         out
     }
 }
