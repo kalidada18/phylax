@@ -19,6 +19,7 @@ pub struct Config {
     pub sigma: SigmaConfig,
     pub output: OutputConfig,
     pub forensics: ForensicsConfig,
+    pub pdns: PdnsConfig,
     #[serde(default)]
     pub thresholds: Vec<ThresholdConfig>,
 }
@@ -75,6 +76,61 @@ impl Default for ForensicsConfig {
             post_seconds: 10,
             max_files: 256,
             min_severity: "high".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PdnsConfig {
+    /// Passive DNS caching + DNS analytics.
+    pub enabled: bool,
+    /// Max distinct resolved IPs cached (evict-oldest at cap).
+    pub max_entries: usize,
+    /// Max domains remembered per IP.
+    pub max_names_per_ip: usize,
+    /// Max client IPs tracked for NXDOMAIN ratios.
+    pub max_clients: usize,
+    /// Max domains tracked for fast-flux.
+    pub max_domains: usize,
+    /// TTL floor in seconds applied to cached records.
+    pub min_ttl_s: u64,
+    /// TTL ceiling in seconds applied to cached records.
+    pub max_ttl_s: u64,
+    /// Sliding window for NXDOMAIN ratio per client.
+    pub nxdomain_window_s: u64,
+    /// Minimum DNS responses in window before NXDOMAIN verdict.
+    pub nxdomain_min_queries: u64,
+    /// NXDOMAIN fraction (0..1) required for verdict.
+    pub nxdomain_ratio: f64,
+    /// Window for distinct public IPs per domain.
+    pub fast_flux_window_s: u64,
+    /// Distinct public IPs in window that indicate fast-flux.
+    pub fast_flux_min_ips: usize,
+    /// Opt-in: flag outbound TCP connections to public IPs absent from passive DNS.
+    /// High signal on client VLANs, noisy on servers with hardcoded IPs — test with --learn.
+    pub no_dns_lookup: bool,
+    /// Max (client, IP) pairs remembered as already reported by `no_dns_lookup`.
+    pub max_reported_pairs: usize,
+}
+
+impl Default for PdnsConfig {
+    fn default() -> Self {
+        PdnsConfig {
+            enabled: true,
+            max_entries: 100_000,
+            max_names_per_ip: 32,
+            max_clients: 50_000,
+            max_domains: 50_000,
+            min_ttl_s: 10,
+            max_ttl_s: 3600,
+            nxdomain_window_s: 300,
+            nxdomain_min_queries: 50,
+            nxdomain_ratio: 0.5,
+            fast_flux_window_s: 300,
+            fast_flux_min_ips: 20,
+            no_dns_lookup: false,
+            max_reported_pairs: 100_000,
         }
     }
 }
@@ -534,6 +590,27 @@ impl Config {
         }
         if !matches!(self.forensics.min_severity.as_str(), "medium" | "high" | "critical") {
             errors.push("forensics.min_severity must be medium, high, or critical".to_string());
+        }
+        if self.pdns.max_entries == 0 || self.pdns.max_names_per_ip == 0 {
+            errors.push("pdns.max_entries and pdns.max_names_per_ip must be >= 1".to_string());
+        }
+        if self.pdns.max_clients == 0 || self.pdns.max_domains == 0 {
+            errors.push("pdns.max_clients and pdns.max_domains must be >= 1".to_string());
+        }
+        if self.pdns.min_ttl_s > self.pdns.max_ttl_s {
+            errors.push("pdns.min_ttl_s must be <= pdns.max_ttl_s".to_string());
+        }
+        if self.pdns.nxdomain_window_s == 0 || self.pdns.nxdomain_min_queries == 0 {
+            errors.push("pdns.nxdomain_window_s and pdns.nxdomain_min_queries must be >= 1".to_string());
+        }
+        if !(0.05..=1.0).contains(&self.pdns.nxdomain_ratio) {
+            errors.push("pdns.nxdomain_ratio must be in 0.05..=1.0".to_string());
+        }
+        if self.pdns.fast_flux_window_s == 0 || self.pdns.fast_flux_min_ips < 2 {
+            errors.push("pdns.fast_flux_window_s must be >= 1 and pdns.fast_flux_min_ips >= 2".to_string());
+        }
+        if self.pdns.max_reported_pairs == 0 {
+            errors.push("pdns.max_reported_pairs must be >= 1".to_string());
         }
         for t in &self.thresholds {
             if !matches!(t.track.as_str(), "by_src" | "by_dst" | "global") {

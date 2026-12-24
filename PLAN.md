@@ -156,7 +156,7 @@ Bounded state, TTL-aware (clamped `min_ttl_s`..`max_ttl_s`), evict-oldest on cap
   `max_ips_per_domain` default 256).
 
 Detections (all emitted through `BehaviorEngine`-style events + added entity
-risk weight via a new `BehaviorEngine::add_signal(...)` helper so they also
+risk weight via the new `BehaviorEngine::add_risk(...)` helper so they also
 contribute to `SIG_ENTITY_RISK` and incident scoring):
 
 | Signature ID | Condition | Severity | MITRE | Default |

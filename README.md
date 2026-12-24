@@ -49,12 +49,12 @@ out of memory, and every drop, suppression, refusal and block is counted or audi
 |---|---|
 | **Web engine** | SQLi, XSS, traversal/LFI/RFI, command injection, Shellshock, Log4Shell/JNDI, SSTI, OGNL/Spring, deserialization, XXE, SSRF, CRLF injection, JWT `alg=none`, webshell uploads, scanner UAs, CVE endpoint probes, outbound leaks (SQL errors, private keys, AWS keys, passwd files). Full **OWASP Core Rule Set 4.33.0-dev** (vendored in `rules/crs/`) plus Phylax's own pack in `rules/phylax/`: chains, TX vars, `capture` → `TX:0..9`, `MATCHED_VAR(S)` narrowing, `TX:/regex/` selectors, transforms (`urlDecode`, `jsDecode`, `cssDecode`, `base64Decode`, `normalizePath`, …), PCRE fallback, paranoia levels 1–4, `SecRuleUpdateTargetById`, shadow packs. |
 | **Content pipeline** | Bounded gzip/deflate/brotli decompression (ratio + size caps), chunked transfer decoding, JSON/XML/multipart/form/cookie field extraction, HTTP response parsing + request↔response pairing, outbound CRS phases. |
-| **Protocols** | TLS ClientHello/ServerHello metadata (SNI, ALPN, JA3/JA3S), DNS query/response parsing, cleartext HTTP/2 (HPACK) decoded into regular HTTP requests. |
+| **Protocols** | TLS ClientHello/ServerHello metadata (SNI, ALPN, JA3/JA3S, JA4 client fingerprint), full DNS response parsing (compressed names, CNAME/A/AAAA answers, TTLs) with answer fields in Sigma (`answer_ips`), cleartext HTTP/2 (HPACK) decoded into regular HTTP requests. |
 | **Sigma** | YAML rules with selections, modifiers (`contains`, `startswith`, `endswith`, `re`, `all`), boolean conditions and quantifiers; **correlation rules** (`event_count` / `value_count`, group-by, sliding timespan); MITRE tags; per-rule rate limits; live reload. |
 | **Threat intel** | IP, CIDR, domain suffix and wildcard indicators with MITRE technique tags; **Suricata `drop ip … msg:"…"` rule feeds**; large EDL support (150k+ entries, multi-feed config); matched on flow IPs, TLS SNI and DNS names. |
 | **Payloads** | YARA via `yara-x` (webshell, Log4Shell, SQLi, XXE, reverse shell, deserialization, executable uploads); escalation-only / flow-end / all-HTTP modes; request and response bodies. |
 | **Anomaly** | Per-source scanner/fuzzer detection (rate, distinct URIs, entropy, 404/403 ratio), DNS tunneling heuristic, sampled flow-size anomalies with warm-up. |
-| **Behavioral NDR** | Per-host entity profiles built from traffic Phylax already sees: **beaconing** (low-jitter periodic connections), **first-seen destination/service** (rarity), **recon fan-out** (many destinations in a window), **exfiltration** (egress z-score vs. the host's own baseline), **DGA** (entropy/digit/consonant heuristics on DNS labels), **JA3 rarity and JA3 fan-out**, and a decayed **per-host risk score** that raises an elevated-risk event when it crosses the threshold. |
+| **Behavioral NDR** | Per-host entity profiles built from traffic Phylax already sees: **beaconing** (low-jitter periodic connections), **first-seen destination/service** (rarity), **recon fan-out** (many destinations in a window), **exfiltration** (egress z-score vs. the host's own baseline), **DGA** (entropy/digit/consonant heuristics on DNS labels), **JA3 rarity and JA3 fan-out**, **passive DNS analytics** (`[pdns]`: high NXDOMAIN ratio `behavior.dns_nxdomain` and public-only fast-flux `behavior.dns_fast_flux` enabled by default, plus opt-in no-prior-DNS lookup `behavior.dns_no_lookup` — all feeding the risk score and mapped to ATT&CK Command and Control `T1071`/`T1568`), and a decayed **per-host risk score** that raises an elevated-risk event when it crosses the threshold. |
 
 
 ## Correlation & incident scoring
@@ -104,6 +104,7 @@ sudo phylax --config phylax.toml eth0
 | Command | What it does |
 |---|---|
 | `phylax [--config FILE] [--learn] [IFACE] [IOC_FILE]` | Run the sensor |
+| `phylax [--config FILE] --replay CAPTURE.pcap` | Replay a classic pcap (Ethernet linktype 1, µs or ns timestamps) through the live detection pipeline and exit with a `replay_summary` JSON line. Never blocks (`nftables` response forced off) and needs no root. |
 | `phylax --detect-profile` | Pick a host profile from CPU count |
 | `phylax doctor` | Check interface, nft, config, rule packs and IOC feeds |
 | `kill -HUP <pid>` | Hot-reload CRS rules, Sigma rules, YARA rules and IOC feeds |
@@ -177,6 +178,15 @@ trustworthy enough to enforce on.
 
 - **Config**: TOML, unknown keys rejected. Start from [`phylax.toml.example`](phylax.toml.example).
 - **Admin** on `127.0.0.1:9090`: `/health` (with version), `/ready`, `/metrics` (Prometheus).
+- **Forensic pcaps** (`[forensics]`, disabled by default): every worker keeps a bounded byte ring
+  (`ring_mb` total across workers is approximate — each worker holds up to `ring_mb` bytes)
+  of raw frames. When an alert at or above `min_severity` (`low`/`medium`/`high`/`critical`) is
+  emitted for a tracked flow, a pcap with `pre_seconds` before and `post_seconds` after the
+  trigger is written to `dir`, capped to `max_files` with oldest-first pruning. Trigger
+  signatures and IPs appear in the filename (`phylax-<ts>-<sig>-<src>.pcap`).
+- **Passive DNS cache** (`[pdns]`): caches `ip -> [domain]` with clamped TTLs (`min_ttl_s`..`max_ttl_s`)
+  and bounded tables (`max_entries`, `max_clients`, `max_domains`). `no_dns_lookup` is opt-in
+  because hosts with hardcoded IPs trigger false positives.
 - **systemd**: hardened unit in [`packaging/phylax.service`](packaging/phylax.service).
 - **Tests**: `cargo test` (add `--no-default-features` to skip `yara-x`).
 
@@ -184,11 +194,13 @@ Prometheus metrics include `phylax_crs_hits_total`, `phylax_sigma_hits_total`,
 `phylax_ioc_hits_total`, `phylax_yara_hits_total`, `phylax_anomaly_hits_total`,
 `phylax_behavior_hits_total`, `phylax_incidents_total`, `phylax_blocks_total`,
 `phylax_blocks_refused_total`, `phylax_behavior_entities`, `phylax_behavior_pairs`,
-`phylax_ioc_entries`, `phylax_active_blocks`, `phylax_stored_flows` and `phylax_event_drops_total`.
+`phylax_ioc_entries`, `phylax_active_blocks`, `phylax_stored_flows`, `phylax_event_drops_total`
+and `phylax_kernel_drops_total` (AF_PACKET `PACKET_STATISTICS` socket drops, also alerted once
+per minute as `sensor.kernel_drops`).
 
 ## Not yet
 
-Aya XDP kernel plane, HTTP/2 over TLS, inline reverse-proxy mode, forensic pcap ring,
+Aya XDP kernel plane, HTTP/2 over TLS, inline reverse-proxy mode,
 rule-pack signing, STIX/MISP feed sync.
 
 ## License
@@ -200,3 +212,7 @@ Copyright the OWASP Foundation and licensed under **Apache-2.0** (see
 [`rules/crs/LICENSE`](rules/crs/LICENSE)). Keep that file and the attribution in
 `rules/crs/000-crs-setup.conf` (`SecComponentSignature "OWASP_CRS/4.33.0-dev"`) when you
 redistribute the pack.
+
+JA4 fingerprinting follows the FoxIO JA4 methodology (JA4 is open source under the FoxIO
+License 1.1 for non-commercial/research or permitted vendor use; Phylax computes the JA4
+string locally from TLS ClientHello fields and does not bundle FoxIO reference databases).

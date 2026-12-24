@@ -119,6 +119,9 @@ fn base64_encode(input: &[u8]) -> String {
 pub fn tactic_for(category: &str, signature_id: &str) -> &'static str {
     match signature_id {
         SIG_BEACON | SIG_DGA | SIG_NEW_JA3 | SIG_JA3_FANOUT => TACTIC_COMMAND_AND_CONTROL,
+        "behavior.dns_nxdomain" | "behavior.dns_fast_flux" | "behavior.dns_no_lookup" => {
+            TACTIC_COMMAND_AND_CONTROL
+        }
         SIG_FANOUT | SIG_NEW_DESTINATION => TACTIC_DISCOVERY,
         SIG_NEW_SERVICE => TACTIC_LATERAL_MOVEMENT,
         SIG_EXFIL => TACTIC_EXFILTRATION,

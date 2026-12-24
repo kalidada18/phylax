@@ -1,4 +1,5 @@
 use md5::{Digest, Md5};
+use sha2::Sha256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsInfo {
@@ -9,6 +10,7 @@ pub struct TlsInfo {
     pub ja3_string: Option<String>,
     pub ja3s: Option<String>,
     pub ja3s_string: Option<String>,
+    pub ja4: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +100,7 @@ struct Extensions {
     groups: Vec<u16>,
     ec_formats: Vec<u8>,
     versions: Vec<u16>,
+    sig_algs: Vec<u16>,
     types: Vec<u16>,
 }
 
@@ -225,6 +228,16 @@ fn parse_extensions(data: &[u8]) -> Result<Extensions, String> {
                 let list_len = fr.u8()? as usize;
                 out.ec_formats.extend_from_slice(fr.take(list_len)?);
             }
+            13 => {
+                // signature_algorithms: u16 byte-length then list of u16 schemes
+                let mut sr = Reader::new(body);
+                let list_len = sr.u16()? as usize;
+                let list = sr.take(list_len)?;
+                let mut lr = Reader::new(list);
+                while lr.remaining() >= 2 {
+                    out.sig_algs.push(lr.u16()?);
+                }
+            }
             43 => {
                 // supported_versions: ServerHello single u16, ClientHello u8-len list
                 if body.len() == 2 {
@@ -282,6 +295,7 @@ fn parse_client_body(body: &[u8]) -> Result<TlsInfo, String> {
         join_u8(&exts.ec_formats),
     );
     let ja3 = md5_hex(ja3_string.as_bytes());
+    let ja4 = ja4_fingerprint(&ciphers, &exts, legacy);
     Ok(TlsInfo {
         version,
         sni: exts.sni,
@@ -290,6 +304,7 @@ fn parse_client_body(body: &[u8]) -> Result<TlsInfo, String> {
         ja3_string: Some(ja3_string),
         ja3s: None,
         ja3s_string: None,
+        ja4: Some(ja4),
     })
 }
 
@@ -327,6 +342,7 @@ fn parse_server_body(body: &[u8]) -> Result<TlsInfo, String> {
         ja3_string: None,
         ja3s: Some(ja3s),
         ja3s_string: Some(ja3s_string),
+        ja4: None,
     })
 }
 
@@ -343,6 +359,88 @@ fn version_name(v: u16) -> String {
 
 fn is_grease(v: u16) -> bool {
     (v & 0x0f0f) == 0x0a0a
+}
+
+fn sha256_12(s: &str) -> String {
+    let hex: String = Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    hex[..12].to_string()
+}
+
+/// FoxIO JA4 (TCP) fingerprint: extension/cipher order-independent, GREASE-excluded.
+fn ja4_fingerprint(ciphers: &[u16], exts: &Extensions, legacy: u16) -> String {
+    let ver_u16 = exts
+        .versions
+        .iter()
+        .copied()
+        .filter(|v| !is_grease(*v))
+        .max()
+        .unwrap_or(legacy);
+    let ver_str = match ver_u16 {
+        0x0304 => "13",
+        0x0303 => "12",
+        0x0302 => "11",
+        0x0301 => "10",
+        0x0300 => "s3",
+        _ => "00",
+    };
+    let sni_part = match exts.sni.as_deref() {
+        Some(s) if !s.is_empty() && s.parse::<std::net::IpAddr>().is_err() => "d",
+        _ => "i",
+    };
+    let cs_clean: Vec<u16> = ciphers.iter().copied().filter(|c| !is_grease(*c)).collect();
+    let mut ex_clean: Vec<u16> = exts
+        .types
+        .iter()
+        .copied()
+        .filter(|t| !is_grease(*t) && *t != 0x0000 && *t != 0x0010)
+        .collect();
+
+    let alpn_part = match exts.alpn.first() {
+        Some(a) if !a.is_empty() => {
+            let first = a.chars().next().unwrap_or('0');
+            let last = a.chars().last().unwrap_or('0');
+            format!("{}{}", first, last)
+        }
+        _ => "00".to_string(),
+    };
+    let ja4_a = format!(
+        "t{}{}{:02}{:02}{}",
+        ver_str,
+        sni_part,
+        cs_clean.len().min(99),
+        ex_clean.len().min(99),
+        alpn_part
+    );
+
+    let mut cs_sorted = cs_clean;
+    cs_sorted.sort_unstable();
+    let cs_str = cs_sorted
+        .iter()
+        .map(|c| format!("{:04x}", c))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ja4_b = sha256_12(&cs_str);
+
+    ex_clean.sort_unstable();
+    let ex_str = ex_clean
+        .iter()
+        .map(|e| format!("{:04x}", e))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sa_str = exts
+        .sig_algs
+        .iter()
+        .copied()
+        .filter(|s| !is_grease(*s))
+        .map(|s| format!("{:04x}", s))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ja4_c = sha256_12(&format!("{}_{}", ex_str, sa_str));
+
+    format!("{}_{}_{}", ja4_a, ja4_b, ja4_c)
 }
 
 fn join_u16(it: impl Iterator<Item = u16>) -> String {
@@ -643,5 +741,65 @@ mod tests {
         assert!(parse_handshake(b"GET /").is_err());
         let rec = tls_record(&ch);
         assert!(parse_handshake(&rec[..7]).unwrap().is_none());
+    }
+
+    fn sig_algs_body(algs: &[u16]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&((algs.len() * 2) as u16).to_be_bytes());
+        for a in algs {
+            b.extend_from_slice(&a.to_be_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn ja4_format_and_order_grease_invariance() {
+        // Non-SNI/ALPN extensions: {43, 13} = 2 -> "02"; ciphers {1301,1302} = 2 -> "02".
+        let ch_a = client_hello(
+            0x0303,
+            &[0x1301, 0x1302],
+            Some("a.example.com"),
+            &["h2"],
+            &[],
+            &[],
+            &[(43, vec![2, 0x03, 0x04]), (13, sig_algs_body(&[0x0403, 0x0501]))],
+        );
+        let ja4_a = parse_client_hello(&tls_record(&ch_a)).unwrap().unwrap().ja4.unwrap();
+        assert_eq!(ja4_a.len(), 36, "unexpected ja4 length: {}", ja4_a);
+        assert!(ja4_a.starts_with("t13d0202h2_"), "expected t13d0202h2 prefix: {}", ja4_a);
+
+        // Shuffled ciphers + GREASE in both lists, reordered exts, different SNI host -> identical JA4.
+        let ch_b = client_hello(
+            0x0303,
+            &[0x1a1a, 0x1302, 0x1301],
+            Some("b.example.net"),
+            &["h2", "http/1.1"],
+            &[],
+            &[],
+            &[(13, sig_algs_body(&[0x0403, 0x0501])), (0x0a0a, vec![]), (43, vec![2, 0x03, 0x04])],
+        );
+        let ja4_b = parse_client_hello(&tls_record(&ch_b)).unwrap().unwrap().ja4.unwrap();
+        assert_eq!(ja4_a, ja4_b, "JA4 must ignore cipher/ext order and GREASE");
+
+        // IP-literal SNI -> 'i', no ALPN -> "00"; b/c parts unchanged by SNI or ALPN.
+        let ch_ip = client_hello(
+            0x0303,
+            &[0x1301, 0x1302],
+            Some("93.184.216.34"),
+            &[],
+            &[],
+            &[],
+            &[(43, vec![2, 0x03, 0x04]), (13, sig_algs_body(&[0x0403, 0x0501]))],
+        );
+        let ja4_ip = parse_client_hello(&tls_record(&ch_ip)).unwrap().unwrap().ja4.unwrap();
+        assert!(ja4_ip.starts_with("t13i020200_"), "expected IP/no-ALPN form: {}", ja4_ip);
+        let parts_ip: Vec<&str> = ja4_ip.split('_').collect();
+        let parts_a: Vec<&str> = ja4_a.split('_').collect();
+        assert_eq!(parts_ip[1], parts_a[1]);
+        assert_eq!(parts_ip[2], parts_a[2]);
+
+        // ServerHello never carries ja4.
+        let sh = server_hello(0x0303, 0x1301, &[]);
+        assert!(parse_server_hello(&tls_record(&sh)).unwrap().unwrap().ja4.is_none());
     }
 }

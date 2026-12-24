@@ -146,3 +146,20 @@ post_seconds = 10
 max_files = 256
 # medium | high | critical
 min_severity = "high"
+
+[pdns]
+enabled = true
+max_entries = 100000
+max_names_per_ip = 32
+max_clients = 50000
+max_domains = 50000
+min_ttl_s = 10
+max_ttl_s = 3600
+nxdomain_window_s = 300
+nxdomain_min_queries = 50
+nxdomain_ratio = 0.5
+fast_flux_window_s = 300
+fast_flux_min_ips = 20
+# Opt-in: flag TCP connections to public IPs never seen in DNS (use --learn first)
+no_dns_lookup = false
+max_reported_pairs = 100000

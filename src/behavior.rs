@@ -206,6 +206,29 @@ impl BehaviorEngine {
         }
     }
 
+    /// Adds risk weight from an external signal (e.g. passive DNS analytics).
+    /// Returns the `SIG_ENTITY_RISK` hit only when the score crosses the threshold.
+    pub fn add_risk(&mut self, entity: IpAddr, weight: f64) -> Option<BehaviorHit> {
+        if !self.cfg.enabled {
+            return None;
+        }
+        let (score, crossed) = self.apply_risk(entity, weight);
+        if crossed {
+            Some(BehaviorHit {
+                signature_id: SIG_ENTITY_RISK,
+                signature_name: format!(
+                    "Elevated risk for {}: score {:.0}",
+                    entity, score
+                ),
+                severity: Severity::High,
+                mitre_technique: None,
+                entity_risk: score,
+            })
+        } else {
+            None
+        }
+    }
+
     /// A TCP connection was opened by `initiator` toward `peer`.
     pub fn on_connection(
         &mut self,

@@ -15,6 +15,7 @@ mod http2;
 mod ioc;
 mod packet;
 mod pcap;
+mod pdns;
 mod response;
 mod rules;
 mod sigma;
@@ -45,7 +46,7 @@ use behavior::{BehaviorEngine, BehaviorHit};
 use capture::{open_capture, read_packet_stats};
 use config::Config;
 use correlate::{community_id, flow_id, Correlator, IncidentHit};
-use dns::{parse_dns, qtype_name, DnsEvent};
+use dns::{parse_dns, parse_dns_message, qtype_name, DnsEvent, DnsMessage};
 use engine::WebEngine;
 use event::{now_ms, Event, EventSink, Severity, ThresholdRule, ThresholdTrack};
 use forensics::ForensicRing;
@@ -53,6 +54,7 @@ use http::{validate_request, HttpLimits, HttpRequest, HttpResponse, ValidationIs
 use ioc::IocSet;
 use packet::{parse_frame, FlowKey, PacketInfo};
 use pcap::PcapReader;
+use pdns::{PassiveDns, PdnsSignal};
 use response::{BlockBackend, NftBackend, ResponseOrchestrator};
 use sigma::{SigmaEngine, SigmaMatch};
 use stream::{ConnectionTracker, MessageResult, TrackedMessage};
@@ -185,6 +187,7 @@ struct Shared {
     counters: Arc<Counters>,
     learn: Option<Mutex<HashMap<u32, u64>>>,
     forensics: Mutex<ForensicRing>,
+    pdns: Mutex<PassiveDns>,
     events: SyncSender<Event>,
 }
 
@@ -251,6 +254,30 @@ fn emit_anomaly(shared: &Shared, key: &FlowKey, req: Option<&HttpRequest>, hit: 
     ev.signature_id = hit.signature_id.to_string();
     ev.signature_name = hit.signature_name;
     emit(shared, ev);
+}
+
+fn emit_pdns_signals(shared: &Shared, template: FlowKey, signals: Vec<PdnsSignal>) {
+    for s in signals {
+        let risk_hit = {
+            let mut b = shared.behavior.lock().unwrap();
+            b.add_risk(s.client, s.risk_weight)
+        };
+        let key = FlowKey { src: s.client, ..template };
+        emit_behavior(
+            shared,
+            &key,
+            BehaviorHit {
+                signature_id: s.signature_id,
+                signature_name: s.signature_name,
+                severity: s.severity,
+                mitre_technique: Some(s.mitre),
+                entity_risk: 0.0,
+            },
+        );
+        if let Some(rh) = risk_hit {
+            emit_behavior(shared, &key, rh);
+        }
+    }
 }
 
 fn emit_behavior(shared: &Shared, key: &FlowKey, hit: BehaviorHit) {
@@ -539,7 +566,7 @@ fn emit_domain_ioc(shared: &Shared, key: &FlowKey, name: &str, detail: &str) {
     }
 }
 
-fn handle_dns(shared: &Shared, key: &FlowKey, ev: &DnsEvent) {
+fn handle_dns(shared: &Shared, key: &FlowKey, ev: &DnsEvent, full: Option<&DnsMessage>) {
     let qt = qtype_name(ev.qtype);
     println!(
         "{{\"ts\":{},\"type\":\"dns\",\"src\":\"{}\",\"dst\":\"{}\",\"sport\":{},\"dport\":{},\"txid\":{},\"qname\":\"{}\",\"qtype\":\"{}\",\"rcode\":{},\"is_response\":{}}}",
@@ -573,6 +600,14 @@ fn handle_dns(shared: &Shared, key: &FlowKey, ev: &DnsEvent) {
         fields.insert("s-port".to_string(), key.dport.to_string());
         fields.insert("protocol".to_string(), "udp".to_string());
         fields.insert("network.transport".to_string(), "udp".to_string());
+        if let Some(m) = full {
+            let ips: Vec<String> = m.answers.iter().filter_map(|a| a.ip.map(|i| i.to_string())).collect();
+            if !ips.is_empty() {
+                let joined = ips.join(",");
+                fields.insert("answer_ips".to_string(), joined.clone());
+                fields.insert("dns.answers".to_string(), joined);
+            }
+        }
         let matches = s.inspect_fields(&fields);
         emit_sigma_matches(shared, key, None, matches);
     }
@@ -594,6 +629,23 @@ fn handle_dns(shared: &Shared, key: &FlowKey, ev: &DnsEvent) {
             emit_behavior(shared, key, hit);
         }
     }
+
+    if let Some(m) = full {
+        let client = if m.is_response { key.dst } else { key.src };
+        let sigs = {
+            let mut p = shared.pdns.lock().unwrap();
+            p.observe(client, m)
+        };
+        if !sigs.is_empty() {
+            let resolver = if m.is_response { key.src } else { key.dst };
+            let sport = if m.is_response { key.dport } else { key.sport };
+            emit_pdns_signals(
+                shared,
+                FlowKey { src: client, dst: resolver, sport, dport: 53, proto: 17 },
+                sigs,
+            );
+        }
+    }
 }
 
 fn handle_tls(shared: &Shared, key: &FlowKey, hs: TlsHandshake) {
@@ -602,7 +654,7 @@ fn handle_tls(shared: &Shared, key: &FlowKey, hs: TlsHandshake) {
         TlsHandshake::ServerHello(i) => i,
     };
     println!(
-        "{{\"ts\":{},\"type\":\"tls\",\"src\":\"{}\",\"dst\":\"{}\",\"sport\":{},\"dport\":{},\"version\":\"{}\",\"sni\":{},\"alpn\":\"{}\",\"ja3\":{},\"ja3s\":{}}}",
+        "{{\"ts\":{},\"type\":\"tls\",\"src\":\"{}\",\"dst\":\"{}\",\"sport\":{},\"dport\":{},\"version\":\"{}\",\"sni\":{},\"alpn\":\"{}\",\"ja3\":{},\"ja3s\":{},\"ja4\":{}}}",
         now_ms(),
         key.src,
         key.dst,
@@ -612,7 +664,8 @@ fn handle_tls(shared: &Shared, key: &FlowKey, hs: TlsHandshake) {
         json_opt_str(&info.sni),
         json_escape(&info.alpn.join(",")),
         json_opt_str(&info.ja3),
-        json_opt_str(&info.ja3s)
+        json_opt_str(&info.ja3s),
+        json_opt_str(&info.ja4)
     );
 
     if let Some(sni) = &info.sni {
@@ -641,6 +694,9 @@ fn handle_tls(shared: &Shared, key: &FlowKey, hs: TlsHandshake) {
         }
         if let Some(j) = &info.ja3s {
             fields.insert("ja3s".to_string(), j.clone());
+        }
+        if let Some(j4) = &info.ja4 {
+            fields.insert("ja4".to_string(), j4.clone());
         }
         if !info.alpn.is_empty() {
             fields.insert("alpn".to_string(), info.alpn.join(","));
@@ -735,13 +791,24 @@ fn process_packet(
                     emit_behavior(shared, &pkt.key, hit);
                 }
             }
+            let pdns_sigs = {
+                let mut p = shared.pdns.lock().unwrap();
+                p.on_flow(
+                    pkt.key.src,
+                    pkt.key.dst,
+                    pkt.key.dport,
+                    update.initiator && pkt.key.proto == 6,
+                )
+            };
+            emit_pdns_signals(shared, pkt.key, pdns_sigs);
         }
         if pkt.key.proto == 17
             && !pkt.payload.is_empty()
             && (pkt.key.sport == 53 || pkt.key.dport == 53)
         {
             if let Some(ev) = parse_dns(pkt.payload) {
-                handle_dns(shared, &pkt.key, &ev);
+                let full = parse_dns_message(pkt.payload);
+                handle_dns(shared, &pkt.key, &ev, full.as_ref());
             }
         }
         if let Some(seq) = pkt.tcp_seq {
@@ -1319,6 +1386,7 @@ fn main() {
         counters: counters.clone(),
         learn: if learn { Some(Mutex::new(HashMap::new())) } else { None },
         forensics: Mutex::new(ForensicRing::new(&cfg.forensics)),
+        pdns: Mutex::new(PassiveDns::new(&cfg.pdns)),
         events: tx,
     });
 
