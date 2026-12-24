@@ -1,0 +1,18 @@
+title: SMB named pipe used for remote service execution
+id: phylax-sigma-smb-svcctl-pipe
+status: experimental
+description: Named pipe svcctl or atsvc accessed over SMB (remote service / scheduled task creation)
+level: high
+tags:
+  - attack.t1021
+  - attack.t1021.002
+  - attack.t1569.002
+logsource:
+  product: windows
+  service: smb
+detection:
+  selection:
+    smb_pipe:
+      - svcctl
+      - atsvc
+  condition: selection

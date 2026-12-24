@@ -1,0 +1,15 @@
+title: Kerberos RC4-only encryption request
+id: phylax-sigma-kerb-rc4
+status: experimental
+description: Kerberos ticket request offers RC4-HMAC (etype 23) without AES (roasting / downgrade indicator)
+level: medium
+tags:
+  - attack.t1558
+  - attack.t1558.004
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    kerberos_rc4_only: 'true'
+  condition: selection

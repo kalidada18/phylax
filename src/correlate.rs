@@ -124,6 +124,11 @@ pub fn tactic_for(category: &str, signature_id: &str) -> &'static str {
         }
         SIG_FANOUT | SIG_NEW_DESTINATION => TACTIC_DISCOVERY,
         SIG_NEW_SERVICE => TACTIC_LATERAL_MOVEMENT,
+        "identity.account_hop" | "identity.new_service_access" => TACTIC_LATERAL_MOVEMENT,
+        "identity.spray"
+        | "identity.bruteforce"
+        | "kerberos.rc4_downgrade"
+        | "kerberos.ticket_lifetime" => TACTIC_INITIAL_ACCESS,
         SIG_EXFIL => TACTIC_EXFILTRATION,
         _ => match category {
             "web_attack" | "payload" | "ioc" => TACTIC_INITIAL_ACCESS,
@@ -631,5 +636,8 @@ mod tests {
         );
         assert_eq!(tactic_for("web_attack", "942100"), TACTIC_INITIAL_ACCESS);
         assert_eq!(tactic_for("anomaly", "anomaly.web_scan"), TACTIC_DISCOVERY);
+        assert_eq!(tactic_for("behavior", "identity.spray"), TACTIC_INITIAL_ACCESS);
+        assert_eq!(tactic_for("behavior", "identity.account_hop"), TACTIC_LATERAL_MOVEMENT);
+        assert_eq!(tactic_for("behavior", "kerberos.rc4_downgrade"), TACTIC_INITIAL_ACCESS);
     }
 }

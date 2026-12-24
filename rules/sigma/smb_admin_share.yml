@@ -1,0 +1,18 @@
+title: SMB administrative share tree connect
+id: phylax-sigma-smb-admin-share
+status: experimental
+description: Connection to ADMIN$ or C$ administrative share over SMB
+level: medium
+tags:
+  - attack.t1021.002
+  - attack.t1078
+logsource:
+  product: windows
+  service: smb
+detection:
+  selection:
+    smb_command: tree_connect
+    smb_share:
+      - admin$
+      - c$
+  condition: selection

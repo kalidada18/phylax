@@ -1,0 +1,18 @@
+title: Scanner SSH client banner
+id: phylax-sigma-ssh-scanner
+status: experimental
+description: SSH banner identifies known scanning/automation tools rather than interactive clients
+level: medium
+tags:
+  - attack.t1595
+  - attack.t1046
+logsource:
+  product: unix
+detection:
+  selection:
+    ssh_client_version|contains:
+      - nmap
+      - masscan
+      - zgrab
+      - libssh
+  condition: selection

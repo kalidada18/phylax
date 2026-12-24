@@ -366,6 +366,173 @@ fn sigma_pack_loads_and_detects() {
 }
 
 #[test]
+fn sigma_phase_c_protocol_rules_load_and_match() {
+    use crate::kerberos::parse_kerberos_message;
+    use crate::proto::{kerberos_fields, rdp_fields, smb_fields, ssh_fields};
+    use crate::rdp::parse_rdp;
+    use crate::smb::SmbStream;
+    use crate::ssh::parse_ssh_banner;
+
+    let mut eng = sigma_engine();
+    assert!(eng.rule_count() >= 15, "expected >= 15 Sigma rules, got {}", eng.rule_count());
+
+    // Real SMB parser output -> ADMIN$ and svcctl rules (and benign IPC$ negative).
+    let mut smb_stream = SmbStream::new();
+    let tc = nb_smb_tree_connect("\\\\server\\ADMIN$", 11);
+    let out = smb_stream.feed(&tc);
+    assert_eq!(out.len(), 1);
+    let ids: Vec<String> = eng
+        .inspect_fields(&smb_fields(&flow(), &out[0]))
+        .into_iter()
+        .map(|m| m.rule_id)
+        .collect();
+    assert!(ids.contains(&"phylax-sigma-smb-admin-share".to_string()), "ADMIN$ rule did not fire: {:?}", ids);
+
+    let mut smb_stream2 = SmbStream::new();
+    let mut pipe_frames = nb_smb_tree_connect("\\\\server\\IPC$", 11);
+    pipe_frames.extend_from_slice(&nb_smb_create("svcctl", 11));
+    let out2 = smb_stream2.feed(&pipe_frames);
+    assert_eq!(out2.len(), 2);
+    assert!(eng
+        .inspect_fields(&smb_fields(&flow(), &out2[0]))
+        .iter()
+        .all(|m| m.rule_id != "phylax-sigma-smb-admin-share"));
+    assert!(eng
+        .inspect_fields(&smb_fields(&flow(), &out2[1]))
+        .iter()
+        .any(|m| m.rule_id == "phylax-sigma-smb-svcctl-pipe"));
+
+    // Real Kerberos parser output -> RC4 rule (AES-only negative).
+    let rc4_kerb = parse_kerberos_message(&as_req_with_etypes(&[23])).expect("rc4 as-req");
+    assert!(eng
+        .inspect_fields(&kerberos_fields(&flow(), "tcp", &rc4_kerb))
+        .iter()
+        .any(|m| m.rule_id == "phylax-sigma-kerb-rc4"));
+    let aes_kerb = parse_kerberos_message(&as_req_with_etypes(&[18, 23])).expect("aes as-req");
+    assert!(!eng
+        .inspect_fields(&kerberos_fields(&flow(), "tcp", &aes_kerb))
+        .iter()
+        .any(|m| m.rule_id == "phylax-sigma-kerb-rc4"));
+
+    // Real RDP parser output -> legacy rule (positive and negative).
+    let legacy = parse_rdp(&rdp_cr(Some(0))).expect("legacy rdp cr");
+    let ids: Vec<String> = eng
+        .inspect_fields(&rdp_fields(&flow(), &legacy))
+        .into_iter()
+        .map(|m| m.rule_id)
+        .collect();
+    assert!(ids.contains(&"phylax-sigma-rdp-legacy".to_string()), "got {:?}", ids);
+
+    let modern = parse_rdp(&rdp_cr(Some(3))).expect("modern rdp cr");
+    assert!(!eng
+        .inspect_fields(&rdp_fields(&flow(), &modern))
+        .iter()
+        .any(|m| m.rule_id == "phylax-sigma-rdp-legacy"));
+
+    // Real SSH parser output -> scanner rule.
+    let ban = match parse_ssh_banner(b"SSH-2.0-NmapNSE_7.94\r\n") {
+        Some(Ok(b)) => b,
+        _ => panic!("ssh banner parse failed"),
+    };
+    assert!(eng
+        .inspect_fields(&ssh_fields(&flow(), &ban, true))
+        .iter()
+        .any(|m| m.rule_id == "phylax-sigma-ssh-scanner"));
+
+    let normal_ssh = match parse_ssh_banner(b"SSH-2.0-OpenSSH_9.6\r\n") {
+        Some(Ok(b)) => b,
+        _ => panic!("openssh banner parse failed"),
+    };
+    assert!(!eng
+        .inspect_fields(&ssh_fields(&flow(), &normal_ssh, true))
+        .iter()
+        .any(|m| m.rule_id == "phylax-sigma-ssh-scanner"));
+}
+
+fn nb_wrap(smb: &[u8]) -> Vec<u8> {
+    let mut v = vec![
+        0,
+        ((smb.len() >> 16) & 0xff) as u8,
+        ((smb.len() >> 8) & 0xff) as u8,
+        (smb.len() & 0xff) as u8,
+    ];
+    v.extend_from_slice(smb);
+    v
+}
+
+fn smb_hdr(cmd: u16, sid: u64) -> Vec<u8> {
+    let mut h = vec![0u8; 64];
+    h[0..4].copy_from_slice(b"\xfeSMB");
+    h[4..6].copy_from_slice(&64u16.to_le_bytes());
+    h[12..14].copy_from_slice(&cmd.to_le_bytes());
+    h[40..48].copy_from_slice(&sid.to_le_bytes());
+    h
+}
+
+fn put_u16le_str(v: &mut Vec<u8>, s: &str) -> (usize, usize) {
+    let off = v.len();
+    for u in s.encode_utf16() {
+        v.extend_from_slice(&u.to_le_bytes());
+    }
+    (off, v.len() - off)
+}
+
+fn nb_smb_tree_connect(path: &str, sid: u64) -> Vec<u8> {
+    let mut h = smb_hdr(3, sid);
+    h.extend_from_slice(&9u16.to_le_bytes());
+    h.extend_from_slice(&0u16.to_le_bytes());
+    h.resize(72, 0);
+    let (off, len) = put_u16le_str(&mut h, path);
+    h[68..70].copy_from_slice(&(off as u16).to_le_bytes());
+    h[70..72].copy_from_slice(&(len as u16).to_le_bytes());
+    nb_wrap(&h)
+}
+
+fn nb_smb_create(name: &str, sid: u64) -> Vec<u8> {
+    let mut h = smb_hdr(5, sid);
+    h.extend_from_slice(&57u16.to_le_bytes());
+    h.resize(120, 0);
+    let (off, len) = put_u16le_str(&mut h, name);
+    h[108..110].copy_from_slice(&(off as u16).to_le_bytes());
+    h[110..112].copy_from_slice(&(len as u16).to_le_bytes());
+    nb_wrap(&h)
+}
+
+fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag, val.len() as u8];
+    v.extend_from_slice(val);
+    v
+}
+
+fn as_req_with_etypes(etypes: &[u8]) -> Vec<u8> {
+    let mut et = Vec::new();
+    for e in etypes {
+        et.extend_from_slice(&der_tlv(0x02, &[*e]));
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&der_tlv(0xa8, &der_tlv(0x30, &et)));
+    let mut req = der_tlv(0xa1, &der_tlv(0x02, &[5]));
+    req.extend_from_slice(&der_tlv(0xa2, &der_tlv(0x02, &[10])));
+    req.extend_from_slice(&der_tlv(0xa4, &der_tlv(0x30, &body)));
+    der_tlv(0x6a, &der_tlv(0x30, &req))
+}
+
+fn rdp_cr(neg: Option<u32>) -> Vec<u8> {
+    let mut inner = Vec::new();
+    if let Some(proto) = neg {
+        inner.extend_from_slice(&[1, 0, 8, 0]);
+        inner.extend_from_slice(&proto.to_le_bytes());
+    }
+    let li = (inner.len() + 6) as u8;
+    let mut x224 = vec![li, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00];
+    x224.extend_from_slice(&inner);
+    let total = (4 + x224.len()) as u16;
+    let mut v = vec![3, 0, (total >> 8) as u8, total as u8];
+    v.extend_from_slice(&x224);
+    v
+}
+
+#[test]
 fn ioc_pack_loads_and_matches() {
     let path = format!("{}/rules/ioc.txt", env!("CARGO_MANIFEST_DIR"));
     let set = IocSet::load(std::path::Path::new(&path)).expect("bundled IOC file must load");

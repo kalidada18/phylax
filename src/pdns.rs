@@ -319,7 +319,7 @@ impl PassiveDns {
         if !self.cfg.enabled || !self.cfg.no_dns_lookup || !tcp_initiator || dport == 53 {
             return Vec::new();
         }
-        if is_non_public_ip(dst) || is_non_public_ip(src) {
+        if is_non_public_ip(dst) {
             return Vec::new();
         }
         if self

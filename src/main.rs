@@ -12,13 +12,19 @@ mod event;
 mod forensics;
 mod http;
 mod http2;
+mod identity;
 mod ioc;
+mod kerberos;
 mod packet;
 mod pcap;
 mod pdns;
+mod proto;
+mod rdp;
 mod response;
 mod rules;
 mod sigma;
+mod smb;
+mod ssh;
 mod stream;
 mod tls;
 mod yara;
@@ -50,11 +56,14 @@ use dns::{parse_dns, parse_dns_message, qtype_name, DnsEvent, DnsMessage};
 use engine::WebEngine;
 use event::{now_ms, Event, EventSink, Severity, ThresholdRule, ThresholdTrack};
 use forensics::ForensicRing;
+use identity::{IdentityEngine, IdentitySignal};
+use kerberos::{parse_kerberos_message, KerberosMeta};
 use http::{validate_request, HttpLimits, HttpRequest, HttpResponse, ValidationIssue};
 use ioc::IocSet;
 use packet::{parse_frame, FlowKey, PacketInfo};
 use pcap::PcapReader;
 use pdns::{PassiveDns, PdnsSignal};
+use proto::{ProtoEvent, ProtoTracker};
 use response::{BlockBackend, NftBackend, ResponseOrchestrator};
 use sigma::{SigmaEngine, SigmaMatch};
 use stream::{ConnectionTracker, MessageResult, TrackedMessage};
@@ -188,6 +197,8 @@ struct Shared {
     learn: Option<Mutex<HashMap<u32, u64>>>,
     forensics: Mutex<ForensicRing>,
     pdns: Mutex<PassiveDns>,
+    identity: Mutex<IdentityEngine>,
+    proto_tracker: Mutex<ProtoTracker>,
     events: SyncSender<Event>,
 }
 
@@ -648,6 +659,106 @@ fn handle_dns(shared: &Shared, key: &FlowKey, ev: &DnsEvent, full: Option<&DnsMe
     }
 }
 
+fn emit_identity_signals(shared: &Shared, template: &FlowKey, signals: Vec<IdentitySignal>) {
+    for s in signals {
+        let key = FlowKey {
+            src: s.src,
+            dst: s.dst,
+            dport: s.dst_port,
+            ..*template
+        };
+        let risk_hit = {
+            let mut b = shared.behavior.lock().unwrap();
+            b.add_risk(s.src, s.risk_weight)
+        };
+        emit_behavior(
+            shared,
+            &key,
+            BehaviorHit {
+                signature_id: s.signature_id,
+                signature_name: s.signature_name,
+                severity: s.severity,
+                mitre_technique: Some(s.mitre),
+                entity_risk: 0.0,
+            },
+        );
+        if let Some(rh) = risk_hit {
+            emit_behavior(shared, &key, rh);
+        }
+    }
+}
+
+fn run_sigma_fields(shared: &Shared, key: &FlowKey, fields: HashMap<String, String>) {
+    if let Some(s) = shared.sigma.lock().unwrap().as_mut() {
+        let matches = s.inspect_fields(&fields);
+        emit_sigma_matches(shared, key, None, matches);
+    }
+}
+
+fn handle_proto_events(shared: &Shared, key: &FlowKey, events: Vec<ProtoEvent>) {
+    for ev in events {
+        match ev {
+            ProtoEvent::Smb(m) => {
+                println!(
+                    "{{\"ts\":{},\"type\":\"smb\",\"src\":\"{}\",\"dst\":\"{}\",\"command\":\"{}\",\"share\":{},\"pipe\":{},\"user\":{},\"status\":{}}}",
+                    now_ms(),
+                    key.src,
+                    key.dst,
+                    m.command,
+                    json_opt_str(&m.share),
+                    json_opt_str(&m.pipe),
+                    json_opt_str(&m.user),
+                    json_opt_str(&m.status_name)
+                );
+                run_sigma_fields(shared, key, proto::smb_fields(key, &m));
+                let auth_events = proto::smb_auth_events(key, &m);
+                if !auth_events.is_empty() {
+                    let sigs: Vec<IdentitySignal> = {
+                        let mut id = shared.identity.lock().unwrap();
+                        auth_events.iter().flat_map(|ev| id.observe(ev)).collect()
+                    };
+                    emit_identity_signals(shared, key, sigs);
+                }
+            }
+            ProtoEvent::Kerberos(m) => handle_kerberos_meta(shared, key, "tcp", &m),
+            ProtoEvent::Rdp(m) => {
+                run_sigma_fields(shared, key, proto::rdp_fields(key, &m));
+            }
+            ProtoEvent::Ssh { banner, from_client } => {
+                run_sigma_fields(shared, key, proto::ssh_fields(key, &banner, from_client));
+            }
+        }
+    }
+}
+
+fn handle_kerberos_meta(shared: &Shared, key: &FlowKey, transport: &str, m: &KerberosMeta) {
+    println!(
+        "{{\"ts\":{},\"type\":\"kerberos\",\"src\":\"{}\",\"dst\":\"{}\",\"transport\":\"{}\",\"msg_type\":\"{}\",\"user\":{},\"realm\":{},\"error\":{}}}",
+        now_ms(),
+        key.src,
+        key.dst,
+        transport,
+        m.msg_name,
+        json_opt_str(&m.user),
+        json_opt_str(&m.realm),
+        json_opt_str(&m.error_name.map(|s| s.to_string()))
+    );
+    run_sigma_fields(shared, key, proto::kerberos_fields(key, transport, m));
+
+    let is_resp = matches!(m.msg_type, 11 | 13 | 30);
+    let (client, server) = if is_resp { (key.dst, key.src) } else { (key.src, key.dst) };
+    let dport = if is_resp { key.sport } else { key.dport };
+    let sigs = {
+        let mut id = shared.identity.lock().unwrap();
+        id.observe_kerberos(client, server, dport, m)
+    };
+    if !sigs.is_empty() {
+        let mut tmpl = *key;
+        tmpl.proto = if transport == "udp" { 17 } else { 6 };
+        emit_identity_signals(shared, &tmpl, sigs);
+    }
+}
+
 fn handle_tls(shared: &Shared, key: &FlowKey, hs: TlsHandshake) {
     let info = match hs {
         TlsHandshake::ClientHello(i) => i,
@@ -809,6 +920,31 @@ fn process_packet(
             if let Some(ev) = parse_dns(pkt.payload) {
                 let full = parse_dns_message(pkt.payload);
                 handle_dns(shared, &pkt.key, &ev, full.as_ref());
+            }
+        }
+        if pkt.key.proto == 17
+            && !pkt.payload.is_empty()
+            && (pkt.key.sport == 88 || pkt.key.dport == 88)
+        {
+            if let Some(m) = parse_kerberos_message(pkt.payload) {
+                handle_kerberos_meta(shared, &pkt.key, "udp", &m);
+            }
+        }
+        if pkt.key.proto == 6 && !pkt.payload.is_empty() {
+            if let Some(seq) = pkt.tcp_seq {
+                let is_client = table
+                    .flows
+                    .get(&pkt.key)
+                    .map(|f| f.initiator)
+                    .unwrap_or(true);
+                let events = shared
+                    .proto_tracker
+                    .lock()
+                    .unwrap()
+                    .feed(&pkt.key, is_client, seq, pkt.tcp_flags, pkt.payload);
+                if !events.is_empty() {
+                    handle_proto_events(shared, &pkt.key, events);
+                }
             }
         }
         if let Some(seq) = pkt.tcp_seq {
@@ -1387,6 +1523,8 @@ fn main() {
         learn: if learn { Some(Mutex::new(HashMap::new())) } else { None },
         forensics: Mutex::new(ForensicRing::new(&cfg.forensics)),
         pdns: Mutex::new(PassiveDns::new(&cfg.pdns)),
+        identity: Mutex::new(IdentityEngine::new(&cfg.identity)),
+        proto_tracker: Mutex::new(ProtoTracker::new(16_384)),
         events: tx,
     });
 

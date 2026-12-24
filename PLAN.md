@@ -238,8 +238,9 @@ window-bounded `HashMap`s with evict-oldest). Consumes normalized auth events:
 | `identity.spray` | one `src_ip` uses ≥ `spray_min_accounts` (default 8) distinct failed accounts within `window_s` (300s) | T1110.003 (Password Spraying) |
 | `identity.bruteforce` | many failures (`bruteforce_min_failures`, default 12) against **one** account from one `src_ip` in window | T1110.001 / T1110.004 |
 | `identity.account_hop` | one account authenticates successfully from ≥ `hop_min_sources` (default 5) distinct `src_ip`s in window | T1078 (Valid Accounts) |
-| `identity.new_service_access` | account accesses a previously unseen (host, service/share) pair after baseline warmup (account has ≥ N historical services) | T1021 (Remote Services) |
-| `kerberos.rc4_downgrade` | Kerberos request offers/uses etype 23 (RC4-HMAC) — roasting indicator when no policy allows RC4 (config `allow_rc4` default false → report-only medium signal) | T1558.004 (Steal or Forge Kerberos Tickets / AS-REP roasting T1558.004) |
+| `identity.new_service_access` | account accesses a previously unseen service/share after baseline warmup (account has > `new_service_min_baseline` distinct services; once per window) | T1021 (Remote Services) |
+| `kerberos.rc4_downgrade` | Kerberos request offers etype 23 (RC4-HMAC) **without AES** (`rc4_only`) — precision indicator that avoids flagging default Windows cipher lists (config `allow_rc4` default false → report-only medium signal, per-source window cooldown) | T1558.004 (Steal or Forge Kerberos Tickets) |
+| `kerberos.ticket_lifetime` | requested ticket lifetime exceeds `max_ticket_lifetime_hours` (default 12h) | T1558.001 (Golden Ticket) |
 
 - Each alert carries `username` (in `signature_name` and added to Sigma fields for
   correlation), `src_ip`, `dst_ip`, and ATT&CK tactic mapped in `tactic_for`

@@ -20,6 +20,7 @@ pub struct Config {
     pub output: OutputConfig,
     pub forensics: ForensicsConfig,
     pub pdns: PdnsConfig,
+    pub identity: IdentityConfig,
     #[serde(default)]
     pub thresholds: Vec<ThresholdConfig>,
 }
@@ -131,6 +132,40 @@ impl Default for PdnsConfig {
             fast_flux_min_ips: 20,
             no_dns_lookup: false,
             max_reported_pairs: 100_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IdentityConfig {
+    pub enabled: bool,
+    pub window_s: u64,
+    pub max_accounts: usize,
+    pub max_sources: usize,
+    pub max_account_peers: usize,
+    pub spray_min_accounts: usize,
+    pub bruteforce_min_failures: u64,
+    pub hop_min_sources: usize,
+    pub new_service_min_baseline: usize,
+    pub allow_rc4: bool,
+    pub max_ticket_lifetime_hours: u64,
+}
+
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        IdentityConfig {
+            enabled: true,
+            window_s: 300,
+            max_accounts: 50_000,
+            max_sources: 50_000,
+            max_account_peers: 64,
+            spray_min_accounts: 8,
+            bruteforce_min_failures: 12,
+            hop_min_sources: 5,
+            new_service_min_baseline: 3,
+            allow_rc4: false,
+            max_ticket_lifetime_hours: 12,
         }
     }
 }
@@ -611,6 +646,24 @@ impl Config {
         }
         if self.pdns.max_reported_pairs == 0 {
             errors.push("pdns.max_reported_pairs must be >= 1".to_string());
+        }
+        if self.identity.window_s == 0 {
+            errors.push("identity.window_s must be >= 1".to_string());
+        }
+        if self.identity.max_accounts == 0
+            || self.identity.max_sources == 0
+            || self.identity.max_account_peers == 0
+        {
+            errors.push("identity.max_accounts, max_sources and max_account_peers must be >= 1".to_string());
+        }
+        if self.identity.spray_min_accounts == 0
+            || self.identity.bruteforce_min_failures == 0
+            || self.identity.hop_min_sources == 0
+        {
+            errors.push("identity spray/bruteforce/hop thresholds must be >= 1".to_string());
+        }
+        if self.identity.max_ticket_lifetime_hours == 0 {
+            errors.push("identity.max_ticket_lifetime_hours must be >= 1".to_string());
         }
         for t in &self.thresholds {
             if !matches!(t.track.as_str(), "by_src" | "by_dst" | "global") {

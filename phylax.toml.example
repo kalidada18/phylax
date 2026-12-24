@@ -163,3 +163,21 @@ fast_flux_min_ips = 20
 # Opt-in: flag TCP connections to public IPs never seen in DNS (use --learn first)
 no_dns_lookup = false
 max_reported_pairs = 100000
+
+[identity]
+enabled = true
+window_s = 300
+max_accounts = 50000
+max_sources = 50000
+max_account_peers = 64
+# One source with >= N distinct failed accounts in window -> identity.spray (T1110.003)
+spray_min_accounts = 8
+# >= N failures against one account from one source -> identity.bruteforce (T1110.001)
+bruteforce_min_failures = 12
+# One account succeeding from >= N distinct source IPs -> identity.account_hop (T1078)
+hop_min_sources = 5
+# Require N baseline services before flagging identity.new_service_access (T1021); 0 disables
+new_service_min_baseline = 3
+# Set true to silence kerberos.rc4_downgrade (etype 23 without AES)
+allow_rc4 = false
+max_ticket_lifetime_hours = 12

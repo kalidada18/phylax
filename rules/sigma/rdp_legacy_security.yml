@@ -1,0 +1,17 @@
+title: RDP legacy security layer negotiation
+id: phylax-sigma-rdp-legacy
+status: experimental
+description: RDP connection requests or negotiates legacy RDP security instead of TLS/NLA
+level: medium
+tags:
+  - attack.t1021
+  - attack.t1021.001
+  - attack.t1078
+logsource:
+  product: windows
+detection:
+  sel_req:
+    rdp_legacy_only: 'true'
+  sel_conf:
+    rdp_legacy_selected: 'true'
+  condition: sel_req or sel_conf

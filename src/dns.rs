@@ -54,6 +54,9 @@ fn decode_name(payload: &[u8], start: usize) -> Option<(String, usize)> {
         }
         pos += 1;
         if len == 0 {
+            if !jumped {
+                next_pos = pos;
+            }
             break;
         }
         let end = pos.checked_add(len as usize)?;
