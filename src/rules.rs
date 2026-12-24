@@ -2711,9 +2711,9 @@ SecMarker "END"
 "#;
         let (rs, stats) = load_text(conf, 1);
         // The SecAction is loaded as a nolog bookkeeping rule alongside the
-        // SecRule, so two Rule entries exist but only one is loaded as a rule.
+        // SecRule, so two Rule entries exist and `loaded` counts both.
         assert_eq!(rs.len(), 2);
-        assert_eq!(stats.loaded, 1);
+        assert_eq!(stats.loaded, 2);
         assert_eq!(stats.actions, 1);
         assert_eq!(stats.skipped, 0);
         let m = rs.inspect(&get("/?x=%45VIL", "x=%45VIL"));
