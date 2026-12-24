@@ -1862,11 +1862,25 @@ fn normalize_ips_in_text(s: &str) -> String {
             pos += 1;
         }
         let tok = &s[start..pos];
-        if tok.parse::<std::net::Ipv4Addr>().is_ok() {
-            out.push_str(tok);
+        let (core, port_suffix) = if tok.parse::<std::net::Ipv6Addr>().is_err() {
+            if let Some((h, p)) = tok.rsplit_once(':') {
+                if !h.is_empty() && !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) {
+                    (h, &tok[h.len()..])
+                } else {
+                    (tok, "")
+                }
+            } else {
+                (tok, "")
+            }
+        } else {
+            (tok, "")
+        };
+        if core.parse::<std::net::Ipv4Addr>().is_ok() {
+            out.push_str(core);
+            out.push_str(port_suffix);
             continue;
         }
-        if let Some((v4, bare_dec)) = parse_obfuscated_ipv4(tok) {
+        if let Some((v4, bare_dec)) = parse_obfuscated_ipv4(core) {
             if bare_dec {
                 let before = &s[..start];
                 let after = &s[pos..];
@@ -1876,15 +1890,18 @@ fn normalize_ips_in_text(s: &str) -> String {
                         || after.starts_with('?')
                         || after.starts_with('#')
                         || after.is_empty());
-                let whole = s.trim() == tok;
+                let whole = s.trim() == core;
                 if !url_host && !whole {
-                    out.push_str(tok);
+                    out.push_str(core);
+                    out.push_str(port_suffix);
                     continue;
                 }
             }
             out.push_str(&v4.to_string());
+            out.push_str(port_suffix);
         } else {
-            out.push_str(tok);
+            out.push_str(core);
+            out.push_str(port_suffix);
         }
     }
     out

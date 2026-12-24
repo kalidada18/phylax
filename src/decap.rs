@@ -334,10 +334,6 @@ impl FrameDecoder {
                     Some(prev) => prev.min(end),
                     None => end,
                 });
-            } else if let Some(prev) = entry.total_len {
-                if prev > fv.offset {
-                    entry.total_len = Some(fv.offset);
-                }
             }
             let complete = entry.complete_payload();
             let bytes_after = entry.total_bytes();
