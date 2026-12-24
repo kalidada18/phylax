@@ -12,6 +12,8 @@ pub struct Counters {
     stored_flows: AtomicU64,
     events_emitted: AtomicU64,
     events_deduped: AtomicU64,
+    events_suppressed: AtomicU64,
+    rejects: AtomicU64,
     crs_hits: AtomicU64,
     sigma_hits: AtomicU64,
     shadow_hits: AtomicU64,
@@ -56,6 +58,15 @@ impl Counters {
     }
     pub fn inc_events_deduped(&self) {
         Self::bump(&self.events_deduped);
+    }
+    pub fn inc_events_suppressed(&self) {
+        Self::bump(&self.events_suppressed);
+    }
+    pub fn rejects_counter(&self) -> &AtomicU64 {
+        &self.rejects
+    }
+    pub fn inc_rejects(&self) {
+        Self::bump(&self.rejects);
     }
     pub fn inc_crs_hits(&self) {
         Self::bump(&self.crs_hits);
@@ -150,6 +161,8 @@ impl Counters {
         m("phylax_flows_total", "New flows created", "counter", self.flows.load(r));
         m("phylax_events_emitted_total", "Events emitted", "counter", self.events_emitted.load(r));
         m("phylax_events_deduped_total", "Events suppressed by dedupe", "counter", self.events_deduped.load(r));
+        m("phylax_events_suppressed_total", "Events suppressed by suppression rules", "counter", self.events_suppressed.load(r));
+        m("phylax_rejects_total", "TCP RST reject responses sent", "counter", self.rejects.load(r));
         m("phylax_crs_hits_total", "CRS rule hits", "counter", self.crs_hits.load(r));
         m("phylax_sigma_hits_total", "Sigma rule hits", "counter", self.sigma_hits.load(r));
         m("phylax_shadow_hits_total", "Shadow rule hits", "counter", self.shadow_hits.load(r));

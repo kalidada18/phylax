@@ -21,8 +21,127 @@ pub struct Config {
     pub forensics: ForensicsConfig,
     pub pdns: PdnsConfig,
     pub identity: IdentityConfig,
+    pub network: NetworkConfig,
+    pub threat_feeds: ThreatFeedsConfig,
+    pub integrity: IntegrityConfig,
+    #[serde(default)]
+    pub suppressions: Vec<SuppressionConfig>,
     #[serde(default)]
     pub thresholds: Vec<ThresholdConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// Master switch for fragment reassembly, tunnel decapsulation and overlap signals.
+    pub enabled: bool,
+    /// Max concurrent incomplete fragmented datagrams in cache (oldest evicted at cap).
+    pub max_fragments: usize,
+    /// Max L4 payload bytes buffered per datagram.
+    pub max_frag_bytes: usize,
+    /// Seconds before an incomplete datagram is discarded.
+    pub frag_ttl_s: u64,
+    /// Tunnel decapsulation recursion budget (0..=2).
+    pub tunnel_budget: usize,
+    /// Fragment overlap evasion alerts allowed globally per minute.
+    pub overlap_alerts_per_min: u32,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_fragments: 4096,
+            max_frag_bytes: 65_535,
+            frag_ttl_s: 30,
+            tunnel_budget: 2,
+            overlap_alerts_per_min: 30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SuppressionConfig {
+    /// Exact signature id, or a prefix ending with '*'.
+    pub signature_id: String,
+    pub src_cidr: Option<String>,
+    pub dst_cidr: Option<String>,
+    pub port: Option<u16>,
+    /// When true, emit the event tagged [suppressed] instead of dropping it.
+    pub log: bool,
+}
+
+impl Default for SuppressionConfig {
+    fn default() -> Self {
+        Self {
+            signature_id: String::new(),
+            src_cidr: None,
+            dst_cidr: None,
+            port: None,
+            log: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThreatFeedsConfig {
+    pub enabled: bool,
+    pub interval_s: u64,
+    pub default_ttl_s: u64,
+    pub min_confidence: u8,
+    pub max_entries: usize,
+    pub feeds: Vec<ThreatFeedSource>,
+}
+
+impl Default for ThreatFeedsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_s: 900,
+            default_ttl_s: 86_400,
+            min_confidence: 50,
+            max_entries: 50_000,
+            feeds: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThreatFeedSource {
+    pub name: String,
+    /// "stix" (STIX 2.1 JSON bundle), "taxii" (TAXII 2.1 envelope) or "misp".
+    pub kind: String,
+    pub url: String,
+    pub api_key: String,
+}
+
+impl Default for ThreatFeedSource {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: "stix".to_string(),
+            url: String::new(),
+            api_key: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntegrityConfig {
+    /// Verify SHA-256 rule manifest before loading or reloading rule packs.
+    pub enabled: bool,
+    /// sha256sum-style manifest file (`<hex>  <path>` lines). Required when enabled.
+    pub manifest_path: String,
+}
+
+impl Default for IntegrityConfig {
+    fn default() -> Self {
+        Self { enabled: false, manifest_path: String::new() }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -254,6 +373,14 @@ pub struct ResponseConfig {
     pub never_block_cidrs: Vec<String>,
     /// Allow behavioral detections (beaconing, exfiltration, ...) to trigger a block.
     pub block_on_behavior: bool,
+    /// Send TCP RSTs for High/Critical web_attack/ioc/sigma detections on TCP flows.
+    pub reject_enabled: bool,
+    /// Max RSTs per source IP per minute.
+    pub reject_per_source_per_min: u32,
+    /// Max RSTs per 5-tuple flow.
+    pub reject_per_flow_max: u32,
+    /// Global RST token bucket refill rate per second.
+    pub reject_global_per_sec: u32,
 }
 
 impl Default for ResponseConfig {
@@ -267,6 +394,10 @@ impl Default for ResponseConfig {
             max_active_blocks: 10_000,
             never_block_cidrs: Vec::new(),
             block_on_behavior: false,
+            reject_enabled: false,
+            reject_per_source_per_min: 30,
+            reject_per_flow_max: 4,
+            reject_global_per_sec: 100,
         }
     }
 }
@@ -384,6 +515,18 @@ pub struct BehaviorConfig {
     pub risk_decay_per_min: f64,
     /// Host risk score that raises an entity risk alert.
     pub risk_alert_threshold: f64,
+    /// Minimum samples in the current hour-of-week bucket before median/MAD scoring.
+    pub robust_baseline_min_samples: u64,
+    /// Median/MAD multiplier k: outlier when value > median + k*1.4826*MAD.
+    pub robust_baseline_k: f64,
+    /// Online half-space-tree flow outlier detection (behavior.ml_outlier).
+    pub ml_outlier_enabled: bool,
+    /// Half-space tree score in [0,1] required to count as an anomalous flow.
+    pub ml_score_threshold: f64,
+    /// Anomalous flows within window required before emitting behavior.ml_outlier.
+    pub ml_sustained_min: u64,
+    /// Group rarity (subnet /24 or /64 + role) enabled. Context-dependent: opt-in.
+    pub peer_rarity_enabled: bool,
 }
 
 impl Default for BehaviorConfig {
@@ -417,6 +560,12 @@ impl Default for BehaviorConfig {
             ja3_fanout_min_servers: 20,
             risk_decay_per_min: 0.05,
             risk_alert_threshold: 60.0,
+            robust_baseline_min_samples: 16,
+            robust_baseline_k: 4.0,
+            ml_outlier_enabled: true,
+            ml_score_threshold: 0.85,
+            ml_sustained_min: 3,
+            peer_rarity_enabled: false,
         }
     }
 }
@@ -665,6 +814,53 @@ impl Config {
         if self.identity.max_ticket_lifetime_hours == 0 {
             errors.push("identity.max_ticket_lifetime_hours must be >= 1".to_string());
         }
+        if self.network.max_fragments == 0 || self.network.max_frag_bytes < 68 {
+            errors.push("network.max_fragments must be >= 1 and max_frag_bytes >= 68".to_string());
+        }
+        if self.network.frag_ttl_s == 0 || self.network.tunnel_budget > 2 {
+            errors.push("network.frag_ttl_s must be >= 1 and tunnel_budget <= 2".to_string());
+        }
+        if self.response.reject_per_source_per_min == 0
+            || self.response.reject_per_flow_max == 0
+            || self.response.reject_global_per_sec == 0
+        {
+            errors.push("response.reject rate limits must be >= 1".to_string());
+        }
+        if !(self.behavior.robust_baseline_k > 0.0)
+            || !(0.5..=1.0).contains(&self.behavior.ml_score_threshold)
+            || self.behavior.ml_sustained_min == 0
+            || self.behavior.robust_baseline_min_samples < 4
+        {
+            errors.push("behavior robust baseline / ml_outlier parameters invalid".to_string());
+        }
+        for s in &self.suppressions {
+            if s.signature_id.trim().is_empty() {
+                errors.push("suppressions.signature_id must not be empty".to_string());
+            }
+            for cidr in [&s.src_cidr, &s.dst_cidr].into_iter().flatten() {
+                if !is_valid_cidr_str(cidr) {
+                    errors.push(format!("suppressions: invalid CIDR '{}'", cidr));
+                }
+            }
+        }
+        if self.threat_feeds.enabled {
+            if self.threat_feeds.interval_s == 0
+                || self.threat_feeds.default_ttl_s == 0
+                || self.threat_feeds.max_entries == 0
+            {
+                errors.push("threat_feeds interval_s, default_ttl_s, max_entries must be >= 1".to_string());
+            }
+            for f in &self.threat_feeds.feeds {
+                if !matches!(f.kind.as_str(), "stix" | "taxii" | "misp")
+                    || (!f.url.starts_with("http://") && !f.url.starts_with("https://"))
+                {
+                    errors.push(format!("threat_feeds feed '{}' needs kind stix|taxii|misp and http(s) url", f.name));
+                }
+            }
+        }
+        if self.integrity.enabled && self.integrity.manifest_path.trim().is_empty() {
+            errors.push("integrity.manifest_path is required when integrity.enabled = true".to_string());
+        }
         for t in &self.thresholds {
             if !matches!(t.track.as_str(), "by_src" | "by_dst" | "global") {
                 errors.push(format!("threshold {}: track must be by_src, by_dst, or global", t.signature_id));
@@ -674,6 +870,19 @@ impl Config {
             }
         }
         errors
+    }
+}
+
+fn is_valid_cidr_str(s: &str) -> bool {
+    let s = s.trim();
+    if let Some((ip_s, p)) = s.split_once('/') {
+        match (ip_s.trim().parse::<std::net::IpAddr>(), p.trim().parse::<u8>()) {
+            (Ok(std::net::IpAddr::V4(_)), Ok(n)) => n <= 32,
+            (Ok(std::net::IpAddr::V6(_)), Ok(n)) => n <= 128,
+            _ => false,
+        }
+    } else {
+        s.parse::<std::net::IpAddr>().is_ok()
     }
 }
 

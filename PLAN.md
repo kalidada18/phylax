@@ -355,6 +355,19 @@ window-bounded `HashMap`s with evict-oldest). Consumes normalized auth events:
   Phylax's HTTP/DNS/TLS Sigma fields so standard Sigma rules load cleanly.
 - Rule-pack signing & checksum verification at load time + SIGHUP reload.
 
+> **Phase D status:** D1–D4 and D6 are implemented on `main`; **D5 (eBPF `libssl` uprobes)
+> remains deferred** (keep behind a cargo feature when designed). Implementation notes:
+> D1 reassembly/overlap and tunnel decap live in `src/decap.rs` with `FrameDecoder` shared
+> by live capture and `--replay` (`[network]` config); `normalizeIp` only converts bare
+> decimals in URL authority or whole-string context to avoid false positives. D3 TCP RSTs
+> are sent via a raw `IPPROTO_RAW` socket with tracked per-flow sequence numbers rather than
+> AF_PACKET, behind `response.reject_*` rails. D4 MAD baselines (`src/baseline.rs`), pure-Rust
+> half-space forest (`src/online_ml.rs`) and pre-router suppressions (`src/suppress.rs`,
+> `[[suppressions]]`) emit non-blocking `behavior` events only. D6 STIX/TAXII/MISP polling
+> (`src/threatfeed.rs`) merges cached feeds with never-expiring manual IOCs, Sigma imports
+> `dns`/`firewall`/`network` categories, and `[integrity]` performs SHA-256 `sha256sum`
+> manifest + pack coverage verification (cryptographic signing and XDP offload remain open).
+
 ---
 
 ## Build & release sequence

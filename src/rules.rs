@@ -246,6 +246,8 @@ pub enum Transform {
     HexEncode,
     /// SHA-1 hex digest of the value.
     Sha1,
+    /// Normalize obfuscated IPv4 literals (decimal/octal/hex/IPv6-mapped) to dotted-quad.
+    NormalizeIp,
 }
 
 impl Transform {
@@ -273,6 +275,7 @@ impl Transform {
             Transform::Length => s.len().to_string(),
             Transform::HexEncode => hex_encode(s),
             Transform::Sha1 => sha1_hex(s),
+            Transform::NormalizeIp => normalize_ips_in_text(s),
         }
     }
 }
@@ -363,9 +366,16 @@ impl Operator {
                     NumOp::Ge => a >= b,
                 }
             }
-            Operator::IpMatch(nets) => match val.trim().parse::<IpAddr>() {
-                Ok(ip) => nets.iter().any(|(net, prefix)| cidr_contains(*net, *prefix, ip)),
-                Err(_) => false,
+            Operator::IpMatch(nets) => {
+                let trimmed = val.trim();
+                let parsed = trimmed
+                    .parse::<IpAddr>()
+                    .ok()
+                    .or_else(|| normalize_ip_literal(trimmed).map(IpAddr::V4));
+                match parsed {
+                    Some(ip) => nets.iter().any(|(net, prefix)| cidr_contains(*net, *prefix, ip)),
+                    None => false,
+                }
             },
             // ModSecurity's `@validate*` operators are inverted: they match when
             // the validation fails. The CRS writes them accordingly, e.g. rule
@@ -1751,6 +1761,134 @@ fn hex_encode(input: &str) -> String {
     out
 }
 
+/// Parses an obfuscated IPv4 literal. Returns `(ipv4, is_bare_decimal)` where
+/// `is_bare_decimal` is true for single-part decimal forms like `2852036454`.
+fn parse_obfuscated_ipv4(s: &str) -> Option<(std::net::Ipv4Addr, bool)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(v6) = s.parse::<std::net::Ipv6Addr>() {
+        return v6.to_ipv4_mapped().map(|v4| (v4, false));
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        if let Ok(v6) = s[1..s.len() - 1].parse::<std::net::Ipv6Addr>() {
+            return v6.to_ipv4_mapped().map(|v4| (v4, false));
+        }
+        return None;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let mut vals: Vec<u64> = Vec::with_capacity(parts.len());
+    let mut any_non_decimal = parts.len() > 1;
+    for (i, p) in parts.iter().enumerate() {
+        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') {
+            if p.len() > 12 || !p.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u64::from_str_radix(p, 8).ok()?
+        } else {
+            if p.len() > 10 || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            u64::from_str_radix(p, 10).ok()?
+        };
+        vals.push(v);
+        let _ = i;
+    }
+    let n = vals.len();
+    let last_max: u64 = match n {
+        1 => 0xffff_ffff,
+        2 => 0xff_ffff,
+        3 => 0xffff,
+        _ => 0xff,
+    };
+    for &v in &vals[..n - 1] {
+        if v > 255 {
+            return None;
+        }
+    }
+    if vals[n - 1] > last_max {
+        return None;
+    }
+    let mut acc: u32 = 0;
+    for (i, &v) in vals[..n - 1].iter().enumerate() {
+        acc |= (v as u32) << (8 * (3 - i));
+    }
+    acc |= vals[n - 1] as u32;
+    if n == 1 {
+        // Leading-zero single-part was parsed as octal above.
+        any_non_decimal = parts[0].starts_with('0');
+    }
+    Some((std::net::Ipv4Addr::from(acc), !any_non_decimal))
+}
+
+pub fn normalize_ip_literal(s: &str) -> Option<std::net::Ipv4Addr> {
+    parse_obfuscated_ipv4(s).map(|(v4, _)| v4)
+}
+
+fn is_ip_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b':'
+}
+
+/// Rewrites obfuscated IPv4 tokens inside a string into dotted-quad notation.
+/// Bare decimal u32 numbers are only converted in URL host context (`//` or `@`
+/// before, `/`/`:`/end after) or when the entire string is that number, so
+/// numeric IDs are not rewritten by accident.
+fn normalize_ips_in_text(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if !is_ip_token_char(bytes[pos]) {
+            let ch_start = pos;
+            pos += 1;
+            while pos < bytes.len() && !bytes[pos].is_ascii() {
+                pos += 1;
+            }
+            out.push_str(&s[ch_start..pos]);
+            continue;
+        }
+        let start = pos;
+        while pos < bytes.len() && is_ip_token_char(bytes[pos]) {
+            pos += 1;
+        }
+        let tok = &s[start..pos];
+        if tok.parse::<std::net::Ipv4Addr>().is_ok() {
+            out.push_str(tok);
+            continue;
+        }
+        if let Some((v4, bare_dec)) = parse_obfuscated_ipv4(tok) {
+            if bare_dec {
+                let before = &s[..start];
+                let after = &s[pos..];
+                let url_host = (before.ends_with("//") || before.ends_with('@'))
+                    && (after.starts_with('/')
+                        || after.starts_with(':')
+                        || after.starts_with('?')
+                        || after.starts_with('#')
+                        || after.is_empty());
+                let whole = s.trim() == tok;
+                if !url_host && !whole {
+                    out.push_str(tok);
+                    continue;
+                }
+            }
+            out.push_str(&v4.to_string());
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
 fn sha1_hex(input: &str) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
@@ -2337,6 +2475,8 @@ fn transform_from_str(s: &str) -> Option<Transform> {
         Some(Transform::HexEncode)
     } else if key.eq_ignore_ascii_case("sha1") {
         Some(Transform::Sha1)
+    } else if key.eq_ignore_ascii_case("normalizeIp") {
+        Some(Transform::NormalizeIp)
     } else {
         None
     }
@@ -3219,5 +3359,39 @@ SecRule TX:LEAK_THRESHOLD "@ge 4" "id:900100,phase:4,msg:'threshold reached',sev
         let hits = rs.inspect_outbound(&get("/", ""), &resp);
         assert_eq!(hits.len(), 1, "hits={:?}", hits);
         assert_eq!(hits[0].rule_id, 900100);
+    }
+
+    #[test]
+    fn normalize_ip_handles_obfuscated_literals() {
+        assert_eq!(normalize_ip_literal("2852036454").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
+        assert_eq!(normalize_ip_literal("0xa9fea9fe").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
+        assert_eq!(normalize_ip_literal("0xa9.0xfe.0xa9.0xfe").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
+        assert_eq!(normalize_ip_literal("0251.0376.0251.0376").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
+        assert_eq!(normalize_ip_literal("0xa9.254.0251.254").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
+        assert_eq!(normalize_ip_literal("::ffff:a9fe:a9fe").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
+        assert_eq!(normalize_ip_literal("::ffff:169.254.169.254").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
+        assert_eq!(normalize_ip_literal("2130706433").map(|v| v.to_string()), Some("127.0.0.1".to_string()));
+        // Invalid / non-IP tokens stay untouched.
+        for bad in ["0x", "0x110000000", "256.1.1.1", "1.2.3.256", "0800", "not-an-ip", "-1", ""] {
+            assert!(normalize_ip_literal(bad).is_none(), "unexpected IP for {:?}", bad);
+        }
+
+        let t = transform_from_str("normalizeIp").unwrap();
+        assert_eq!(t.apply("http://0xa9fea9fe/latest/meta-data"), "http://169.254.169.254/latest/meta-data");
+        assert_eq!(t.apply("http://2852036454/latest"), "http://169.254.169.254/latest");
+        assert_eq!(t.apply("http://[::ffff:a9fe:a9fe]/"), "http://[169.254.169.254]/");
+        // Bare numeric query parameter is NOT rewritten (no false positive on order IDs).
+        assert_eq!(t.apply("order_id=2852036454&port=080"), "order_id=2852036454&port=080");
+    }
+
+    #[test]
+    fn ip_match_matches_obfuscated_literals() {
+        let nets = vec![("169.254.0.0".parse::<IpAddr>().unwrap(), 16u8)];
+        let op = Operator::IpMatch(nets);
+        assert!(op.matches("0xa9fea9fe", &HashMap::new()));
+        assert!(op.matches(" 2852036454 ", &HashMap::new()));
+        assert!(op.matches("::ffff:a9fe:a9fe", &HashMap::new()));
+        assert!(!op.matches("0x08080808", &HashMap::new()));
+        assert!(!op.matches("plain-text", &HashMap::new()));
     }
 }

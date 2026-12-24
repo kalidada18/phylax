@@ -1,11 +1,13 @@
 mod admin;
 mod anomaly;
 mod behavior;
+mod baseline;
 mod body;
 mod capture;
 mod config;
 mod content;
 mod correlate;
+mod decap;
 mod dns;
 mod engine;
 mod event;
@@ -13,8 +15,10 @@ mod forensics;
 mod http;
 mod http2;
 mod identity;
+mod integrity;
 mod ioc;
 mod kerberos;
+mod online_ml;
 mod packet;
 mod pcap;
 mod pdns;
@@ -25,7 +29,9 @@ mod rules;
 mod sigma;
 mod smb;
 mod ssh;
+mod suppress;
 mod stream;
+mod threatfeed;
 mod tls;
 mod yara;
 
@@ -56,15 +62,18 @@ use dns::{parse_dns, parse_dns_message, qtype_name, DnsEvent, DnsMessage};
 use engine::WebEngine;
 use event::{now_ms, Event, EventSink, Severity, ThresholdRule, ThresholdTrack};
 use forensics::ForensicRing;
+use baseline::{BaselineHit, RobustBaseline};
 use identity::{IdentityEngine, IdentitySignal};
 use kerberos::{parse_kerberos_message, KerberosMeta};
 use http::{validate_request, HttpLimits, HttpRequest, HttpResponse, ValidationIssue};
 use ioc::IocSet;
-use packet::{parse_frame, FlowKey, PacketInfo};
+use packet::{FlowKey, PacketInfo};
 use pcap::PcapReader;
 use pdns::{PassiveDns, PdnsSignal};
 use proto::{ProtoEvent, ProtoTracker};
-use response::{BlockBackend, NftBackend, ResponseOrchestrator};
+use online_ml::MlOutlierEngine;
+use response::{BlockBackend, NftBackend, RawRejectBackend, RejectController, ResponseOrchestrator};
+use suppress::SuppressionEngine;
 use sigma::{SigmaEngine, SigmaMatch};
 use stream::{ConnectionTracker, MessageResult, TrackedMessage};
 use tls::TlsHandshake;
@@ -199,6 +208,9 @@ struct Shared {
     pdns: Mutex<PassiveDns>,
     identity: Mutex<IdentityEngine>,
     proto_tracker: Mutex<ProtoTracker>,
+    tcp_seqs: Mutex<HashMap<FlowKey, (u32, Instant)>>,
+    baseline: Mutex<RobustBaseline>,
+    online_ml: Mutex<MlOutlierEngine>,
     events: SyncSender<Event>,
 }
 
@@ -609,6 +621,8 @@ fn handle_dns(shared: &Shared, key: &FlowKey, ev: &DnsEvent, full: Option<&DnsMe
         fields.insert("dst_ip".to_string(), key.dst.to_string());
         fields.insert("c-port".to_string(), key.sport.to_string());
         fields.insert("s-port".to_string(), key.dport.to_string());
+        fields.insert("src_port".to_string(), key.sport.to_string());
+        fields.insert("dst_port".to_string(), key.dport.to_string());
         fields.insert("protocol".to_string(), "udp".to_string());
         fields.insert("network.transport".to_string(), "udp".to_string());
         if let Some(m) = full {
@@ -868,16 +882,93 @@ fn finish_flow(shared: &Shared, key: FlowKey, f: FlowStats) {
             emit_behavior(shared, &key, hit);
         }
     }
+    if shared.cfg.behavior.enabled {
+        let (client, server, dport) = if f.initiator {
+            (key.src, key.dst, key.dport)
+        } else {
+            (key.dst, key.src, key.sport)
+        };
+        let b_hits = {
+            let mut rb = shared.baseline.lock().unwrap();
+            rb.observe(client, dport, f.bytes, now_ms(), &shared.cfg.behavior)
+        };
+        for h in b_hits {
+            emit_baseline_hit(shared, &key, &h, 15.0);
+        }
+        let ml_hit = {
+            let mut ml = shared.online_ml.lock().unwrap();
+            ml.observe(client, server, dport, f.bytes, f.packets, duration_ms as u64, now_ms(), &shared.cfg.behavior)
+        };
+        if let Some((score, entity)) = ml_hit {
+            let mut ev = base_event(&key);
+            ev.severity = Severity::Medium;
+            ev.category = "behavior".to_string();
+            ev.source_engine = "online_ml".to_string();
+            ev.signature_id = "behavior.ml_outlier".to_string();
+            ev.signature_name = format!(
+                "Online half-space flow outlier for {} -> {}:{} (score {:.3}, {} bytes, {} packets)",
+                client, server, dport, score, f.bytes, f.packets
+            );
+            shared.counters.inc_behavior_hits();
+            emit(shared, ev);
+            let risk_hit = {
+                let mut b = shared.behavior.lock().unwrap();
+                b.add_risk(entity, 12.0)
+            };
+            if let Some(rh) = risk_hit {
+                emit_behavior(shared, &key, rh);
+            }
+        }
+    }
+}
+
+fn emit_baseline_hit(shared: &Shared, key: &FlowKey, hit: &BaselineHit, risk_weight: f64) {
+    shared.counters.inc_behavior_hits();
+    let mut ev = base_event(key);
+    ev.severity = hit.severity;
+    ev.category = "behavior".to_string();
+    ev.source_engine = "baseline".to_string();
+    ev.signature_id = hit.signature_id.to_string();
+    ev.signature_name = hit.signature_name.clone();
+    emit(shared, ev);
+    let rh = {
+        let mut b = shared.behavior.lock().unwrap();
+        b.add_risk(hit.entity, risk_weight)
+    };
+    if let Some(h) = rh {
+        emit_behavior(shared, key, h);
+    }
 }
 
 fn process_packet(
     shared: &Shared,
     table: &mut FlowTable,
     tracker: &mut ConnectionTracker,
+    decoder: &mut decap::FrameDecoder,
     frame: &[u8],
 ) {
     shared.counters.inc_packets();
-    if let Some(pkt) = parse_frame(frame) {
+    let decoded = decoder.process(frame);
+    for o in decoded.overlaps {
+        let mut ev = base_event(&FlowKey {
+            src: o.src,
+            dst: o.dst,
+            sport: 0,
+            dport: 0,
+            proto: o.proto,
+        });
+        ev.severity = Severity::Medium;
+        ev.category = "protocol_abuse".to_string();
+        ev.source_engine = "decap".to_string();
+        ev.signature_id = "evasion.fragment_overlap".to_string();
+        ev.signature_name = format!(
+            "Conflicting IP fragment overlap ({} overlapping bytes, first-seen kept)",
+            o.overlap_bytes
+        );
+        emit(shared, ev);
+    }
+    for dp in &decoded.packets {
+        let pkt = dp.as_info();
         {
             let mut fx = shared.forensics.lock().unwrap();
             if fx.enabled() {
@@ -930,6 +1021,20 @@ fn process_packet(
                 handle_kerberos_meta(shared, &pkt.key, "udp", &m);
             }
         }
+        if pkt.key.proto == 6 {
+            if let Some(seq) = pkt.tcp_seq {
+                let mut seqs = shared.tcp_seqs.lock().unwrap();
+                if seqs.len() >= 8192 && !seqs.contains_key(&pkt.key) {
+                    if let Some(old_k) = seqs.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
+                        seqs.remove(&old_k);
+                    }
+                }
+                let adv = pkt.payload.len() as u32
+                    + u32::from(pkt.tcp_flags & 0x02 != 0)
+                    + u32::from(pkt.tcp_flags & 0x01 != 0);
+                seqs.insert(pkt.key, (seq.wrapping_add(adv), Instant::now()));
+            }
+        }
         if pkt.key.proto == 6 && !pkt.payload.is_empty() {
             if let Some(seq) = pkt.tcp_seq {
                 let is_client = table
@@ -961,6 +1066,7 @@ fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
     let idle = Duration::from_secs(shared.cfg.flow.timeout_established_s);
     let mut table = FlowTable::new(shared.cfg.flow.max_concurrent_flows, idle);
     let mut tracker = ConnectionTracker::new(shared.limits.clone(), shared.cfg.flow.max_stream_bytes, idle);
+    let mut decoder = decap::FrameDecoder::new(&shared.cfg.network);
     let mut buf = vec![0u8; 65536];
     let mut last_sweep = Instant::now();
     let mut last_drop_alert = Instant::now();
@@ -975,7 +1081,7 @@ fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
             )
         };
         if n > 0 {
-            process_packet(&shared, &mut table, &mut tracker, &buf[..n as usize]);
+            process_packet(&shared, &mut table, &mut tracker, &mut decoder, &buf[..n as usize]);
         } else if n < 0 {
             let err = std::io::Error::last_os_error();
             match err.raw_os_error() {
@@ -1034,11 +1140,14 @@ fn run_replay(path: &Path, shared: Arc<Shared>, ready: Arc<AtomicBool>) {
     let mut table = FlowTable::new(shared.cfg.flow.max_concurrent_flows, idle);
     let mut tracker =
         ConnectionTracker::new(shared.limits.clone(), shared.cfg.flow.max_stream_bytes, idle);
+    let mut decoder = decap::FrameDecoder::new(&shared.cfg.network);
     ready.store(true, Ordering::Relaxed);
 
     loop {
         match reader.next_packet() {
-            Ok(Some((_ts_ms, frame))) => process_packet(&shared, &mut table, &mut tracker, &frame),
+            Ok(Some((_ts_ms, frame))) => {
+                process_packet(&shared, &mut table, &mut tracker, &mut decoder, &frame)
+            }
             Ok(None) => break,
             Err(e) => {
                 eprintln!("phylax: replay read {}: {}", path.display(), e);
@@ -1093,7 +1202,24 @@ fn load_iocs(cfg: &Config) -> IocSet {
     set
 }
 
+fn integrity_ok(cfg: &Config) -> bool {
+    if !cfg.integrity.enabled {
+        return true;
+    }
+    match integrity::verify_manifest_file(&cfg.integrity.manifest_path, &cfg.web.crs.rule_pack) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("phylax: rule-pack integrity verification failed: {}", e);
+            false
+        }
+    }
+}
+
 fn load_engine(cfg: &Config) -> Arc<WebEngine> {
+    if !integrity_ok(cfg) {
+        eprintln!("phylax: falling back to built-in rule pack because manifest verification failed");
+        return Arc::new(WebEngine::with_threshold(cfg.web.crs.inbound_threshold));
+    }
     match WebEngine::from_config(&cfg.web.crs) {
         Ok(e) => {
             eprintln!(
@@ -1111,6 +1237,9 @@ fn load_engine(cfg: &Config) -> Arc<WebEngine> {
 }
 
 fn load_sigma_engine(cfg: &Config) -> Option<SigmaEngine> {
+    if !integrity_ok(cfg) {
+        return None;
+    }
     if !cfg.sigma.enabled {
         return None;
     }
@@ -1226,6 +1355,8 @@ struct Router {
     shared: Arc<Shared>,
     sink: EventSink,
     response: Option<ResponseOrchestrator>,
+    reject: Option<RejectController>,
+    suppressions: SuppressionEngine,
     correlator: Correlator,
     rx: Receiver<Event>,
 }
@@ -1246,7 +1377,15 @@ impl Router {
         }
     }
 
-    fn route(&mut self, ev: Event) {
+    fn route(&mut self, mut ev: Event) {
+        if let Some(log_it) = self.suppressions.matches(&ev) {
+            self.shared.counters.inc_events_suppressed();
+            if log_it {
+                ev.signature_name = format!("[suppressed] {}", ev.signature_name);
+                self.sink.emit(ev);
+            }
+            return;
+        }
         let key = FlowKey {
             src: ev.src,
             dst: ev.dst,
@@ -1288,6 +1427,19 @@ impl Router {
         }
         let blockable = matches!(category.as_str(), "web_attack" | "ioc" | "sigma")
             || (category == "behavior" && self.shared.cfg.response.block_on_behavior);
+        if let Some(rej) = &mut self.reject {
+            let (fwd, rev) = {
+                let seqs = self.shared.tcp_seqs.lock().unwrap();
+                let rev_key = FlowKey { src: key.dst, dst: key.src, sport: key.dport, dport: key.sport, proto: 6 };
+                let now = Instant::now();
+                let f = seqs.get(&key).filter(|(_, t)| now.duration_since(*t).as_secs() < 300).map(|(s, _)| *s);
+                let r = seqs.get(&rev_key).filter(|(_, t)| now.duration_since(*t).as_secs() < 300).map(|(s, _)| *s);
+                (f, r)
+            };
+            if rej.on_event(&key, severity, &category, fwd, rev, &mut self.sink, self.shared.counters.rejects_counter()) {
+                self.shared.counters.inc_rejects();
+            }
+        }
         if blockable {
             if let Some(resp) = &mut self.response {
                 if resp.on_event(&key, severity, &category, &mut self.sink) {
@@ -1386,6 +1538,9 @@ fn build_sink(cfg: &Config) -> EventSink {
 }
 
 fn load_yara_engine(cfg: &Config) -> Option<YaraEngine> {
+    if !integrity_ok(cfg) {
+        return None;
+    }
     if !cfg.yara.enabled {
         return None;
     }
@@ -1525,8 +1680,14 @@ fn main() {
         pdns: Mutex::new(PassiveDns::new(&cfg.pdns)),
         identity: Mutex::new(IdentityEngine::new(&cfg.identity)),
         proto_tracker: Mutex::new(ProtoTracker::new(16_384)),
+        tcp_seqs: Mutex::new(HashMap::new()),
+        baseline: Mutex::new(RobustBaseline::new()),
+        online_ml: Mutex::new(MlOutlierEngine::new()),
         events: tx,
     });
+    if replay_path.is_none() {
+        threatfeed::spawn_poller(Arc::downgrade(&shared), cfg.threat_feeds.clone());
+    }
 
     // Replay never enforces nftables blocks, even if response.enabled is true.
     let response = if cfg.response.enabled && !learn && replay_path.is_none() {
@@ -1535,10 +1696,20 @@ fn main() {
     } else {
         None
     };
+    let reject = if cfg.response.reject_enabled && !learn && replay_path.is_none() {
+        Some(RejectController::new(
+            cfg.response.clone(),
+            Box::new(RawRejectBackend::new(cfg.response.dry_run)),
+        ))
+    } else {
+        None
+    };
     let router = Router {
         shared: shared.clone(),
         sink: build_sink(&cfg),
         response,
+        reject,
+        suppressions: SuppressionEngine::new(&cfg.suppressions),
         correlator: Correlator::new(cfg.correlation.clone()),
         rx,
     };
@@ -1596,6 +1767,9 @@ fn main() {
     loop {
         thread::sleep(Duration::from_millis(200));
         if RELOAD.swap(false, Ordering::Relaxed) {
+            if !integrity_ok(&shared.cfg) {
+                eprintln!("phylax: SIGHUP reload aborted by integrity check; keeping all previous rules");
+            } else {
             match WebEngine::from_config(&shared.cfg.web.crs) {
                 Ok(e) => {
                     let count = e.rule_count();
@@ -1611,6 +1785,7 @@ fn main() {
             shared.counters.set_ioc_entries(new_ioc.len() as u64);
             *shared.ioc.write().unwrap() = Arc::new(new_ioc);
             eprintln!("phylax: reloaded sigma, yara and IOC feeds");
+            }
         }
         {
             let mut a = shared.anomaly.lock().unwrap();

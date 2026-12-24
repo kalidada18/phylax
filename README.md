@@ -26,36 +26,39 @@ out of memory, and every drop, suppression, refusal and block is counted or audi
                │
         AF_PACKET capture  ──►  fanout workers (PACKET_FANOUT_HASH)
                │
+        Decap/fragments ──► GRE · ERSPAN · VXLAN · Geneve, IPv4/IPv6 reassembly
         TCP reassembly  ──►  HTTP/1 · TLS handshake · HTTP/2 (h2c)
                │                    │
                │                    ├─► web engine      OWASP CRS 4.x packs + transforms
                │                    ├─► Sigma           YAML rules + correlation windows
-               │                    ├─► IOC             IP/CIDR/domain feeds + Suricata ip rules
+               │                    ├─► IOC             IP/CIDR/domain feeds + expiring STIX/MISP feeds
                │                    ├─► YARA            payload signatures (request + response)
                │                    ├─► anomaly         scanner/fuzzer, DNS tunnel, flow EWMA
-               │                    └─► behavior        entity profiles, beaconing, rarity, exfil
+               │                    └─► behavior        entity profiles, MAD baselines, online ML, beaconing
                │
                ▼
         bounded event channel ──► event router
+                                   ├─► suppressions ([[suppressions]] analyst rule filters)
                                    ├─► correlator (multi-engine, kill-chain, fan-out incidents)
                                    ├─► thresholds (Suricata-style per-signature limits)
                                    ├─► dedupe + fast.log + eve-style JSONL + syslog
-                                   └─► response ──► nftables block (safety rails + audit)
+                                   └─► response ──► nftables block / TCP RST reject (safety rails + audit)
 ```
 
 ## What it detects
 
 | Layer | Coverage |
 |---|---|
-| **Web engine** | SQLi, XSS, traversal/LFI/RFI, command injection, Shellshock, Log4Shell/JNDI, SSTI, OGNL/Spring, deserialization, XXE, SSRF, CRLF injection, JWT `alg=none`, webshell uploads, scanner UAs, CVE endpoint probes, outbound leaks (SQL errors, private keys, AWS keys, passwd files). Full **OWASP Core Rule Set 4.33.0-dev** (vendored in `rules/crs/`) plus Phylax's own pack in `rules/phylax/`: chains, TX vars, `capture` → `TX:0..9`, `MATCHED_VAR(S)` narrowing, `TX:/regex/` selectors, transforms (`urlDecode`, `jsDecode`, `cssDecode`, `base64Decode`, `normalizePath`, …), PCRE fallback, paranoia levels 1–4, `SecRuleUpdateTargetById`, shadow packs. |
+| **Web engine** | SQLi, XSS, traversal/LFI/RFI, command injection, Shellshock, Log4Shell/JNDI, SSTI, OGNL/Spring, deserialization, XXE, SSRF, CRLF injection, JWT `alg=none`, webshell uploads, scanner UAs, CVE endpoint probes, outbound leaks (SQL errors, private keys, AWS keys, passwd files). SSRF internal/obfuscated IP literals (hex, decimal, short-form, IPv4-mapped IPv6) via `normalizeIp` + rule `750051`. Full **OWASP Core Rule Set 4.33.0-dev** (vendored in `rules/crs/`) plus Phylax's own pack in `rules/phylax/`: chains, TX vars, `capture` → `TX:0..9`, `MATCHED_VAR(S)` narrowing, `TX:/regex/` selectors, transforms (`urlDecode`, `jsDecode`, `cssDecode`, `base64Decode`, `normalizePath`, `normalizeIp`, …), PCRE fallback, paranoia levels 1–4, `SecRuleUpdateTargetById`, shadow packs. |
 | **Content pipeline** | Bounded gzip/deflate/brotli decompression (ratio + size caps), chunked transfer decoding, JSON/XML/multipart/form/cookie field extraction, HTTP response parsing + request↔response pairing, outbound CRS phases. |
+| **Capture, decap & anti-evasion** | Bounded IPv4/IPv6 fragment reassembly (first-seen wins) with **fragment-overlap conflict alerts** (`evasion.fragment_overlap`, category `protocol_abuse`), stacked 802.1Q VLAN tags (up to 4), IPv6 extension header walking (up to 8), and bounded decapsulation of **GRE/ERSPAN, VXLAN and Geneve** (`network.tunnel_budget`). HTTP request smuggling framing checks flag whitespace before a `Content-Length`/`Transfer-Encoding` colon (`920271`), control characters after SP/tab in framing values (`920272`) and obfuscated chunked tokens (`920273`). Both live capture and `--replay` share the exact same decoder. |
 | **Protocols** | TLS ClientHello/ServerHello metadata (SNI, ALPN, JA3/JA3S, JA4 client fingerprint), full DNS response parsing (compressed names, CNAME/A/AAAA answers, TTLs) with answer fields in Sigma (`answer_ips`), cleartext HTTP/2 (HPACK) decoded into regular HTTP requests, plus metadata-only **SMB2/3** (`smb_command`, `smb_share`, `smb_pipe`, `smb_status`, `smb_user` from NTLMv2 Type 3), **Kerberos** TCP/UDP 88 (`kerberos_msg_type`, `kerberos_user`, `kerberos_realm`, `kerberos_service`, `kerberos_error`, `kerberos_etype`, ticket lifetime), **RDP** (`rdp_cookie` from `mstshash`, `rdp_protocol_neg`, `rdp_legacy_only`, `rdp_legacy_selected`) and **SSH** banners (`ssh_client_version`, `ssh_server_version`). Port-independent magic matching catches SSH, RDP, SMB and TCP Kerberos on non-standard ports. |
 | **East-west & identity** | Bounded `[identity]` correlation across SMB and Kerberos auth events: **password spraying** (`identity.spray`, T1110.003), **brute force** (`identity.bruteforce`, T1110.001), **account hopping** (`identity.account_hop`, T1078, successful auth from ≥5 sources), **new service access** (`identity.new_service_access`, T1021, after baseline warmup), **Kerberos RC4 downgrade** (`kerberos.rc4_downgrade`, T1558.004, RC4 offered without AES — precision rule so default Windows cipher lists do not false-positive; silence with `identity.allow_rc4 = true`) and **long ticket lifetime** (`kerberos.ticket_lifetime`, T1558.001, golden-ticket indicator). Emitted as non-blocking `behavior` events and fed into entity risk scores. Bundled Sigma rules match `ADMIN$` share connects, `svcctl`/`atsvc` pipes, RC4-only Kerberos, legacy RDP security and scanner SSH banners. |
-| **Sigma** | YAML rules with selections, modifiers (`contains`, `startswith`, `endswith`, `re`, `all`), boolean conditions and quantifiers; **correlation rules** (`event_count` / `value_count`, group-by, sliding timespan); MITRE tags; per-rule rate limits; live reload. |
-| **Threat intel** | IP, CIDR, domain suffix and wildcard indicators with MITRE technique tags; **Suricata `drop ip … msg:"…"` rule feeds**; large EDL support (150k+ entries, multi-feed config); matched on flow IPs, TLS SNI and DNS names. |
+| **Sigma** | YAML rules with `web`/`proxy` plus `dns`, `firewall` and `network` logsource categories (canonical Sigma field names like `dns.query.name`, `source_ip`, `dst_port` mapped onto Phylax's HTTP/DNS/flow fields), selections, modifiers (`contains`, `startswith`, `endswith`, `re`, `all`), boolean conditions and quantifiers; **correlation rules** (`event_count` / `value_count`, group-by, sliding timespan); MITRE tags; per-rule rate limits; live reload. |
+| **Threat intel** | IP, CIDR, domain suffix and wildcard indicators with MITRE technique tags; **Suricata `drop ip … msg:"…"` rule feeds**; large EDL support (150k+ entries, multi-feed config); matched on flow IPs, TLS SNI and DNS names. **External feed poller** (`[threat_feeds]`): polls STIX 2.1 bundles, TAXII 2.1 object URLs, MISP attribute JSON and plain lists on an interval, tracks confidence/source/TTL per indicator, deduplicates, auto-expires stale IOCs (manual `[ioc]` files never expire and are never overwritten by feed entries), and keeps the last good feed cache on fetch errors. |
 | **Payloads** | YARA via `yara-x` (webshell, Log4Shell, SQLi, XXE, reverse shell, deserialization, executable uploads); escalation-only / flow-end / all-HTTP modes; request and response bodies. |
 | **Anomaly** | Per-source scanner/fuzzer detection (rate, distinct URIs, entropy, 404/403 ratio), DNS tunneling heuristic, sampled flow-size anomalies with warm-up. |
-| **Behavioral NDR** | Per-host entity profiles built from traffic Phylax already sees: **beaconing** (low-jitter periodic connections), **first-seen destination/service** (rarity), **recon fan-out** (many destinations in a window), **exfiltration** (egress z-score vs. the host's own baseline), **DGA** (entropy/digit/consonant heuristics on DNS labels), **JA3 rarity and JA3 fan-out**, **passive DNS analytics** (`[pdns]`: high NXDOMAIN ratio `behavior.dns_nxdomain` and public-only fast-flux `behavior.dns_fast_flux` enabled by default, plus opt-in no-prior-DNS lookup `behavior.dns_no_lookup` — all feeding the risk score and mapped to ATT&CK Command and Control `T1071`/`T1568`), and a decayed **per-host risk score** that raises an elevated-risk event when it crosses the threshold. |
+| **Behavioral NDR** | Per-host entity profiles built from traffic Phylax already sees: **beaconing** (low-jitter periodic connections), **first-seen destination/service** (rarity), **recon fan-out** (many destinations in a window), **exfiltration** (egress z-score vs. the host's own baseline), **DGA** (entropy/digit/consonant heuristics on DNS labels), **JA3 rarity and JA3 fan-out**, **passive DNS analytics** (`[pdns]`: high NXDOMAIN ratio `behavior.dns_nxdomain` and public-only fast-flux `behavior.dns_fast_flux` enabled by default, plus opt-in no-prior-DNS lookup `behavior.dns_no_lookup` — all feeding the risk score and mapped to ATT&CK Command and Control `T1071`/`T1568`), and a decayed **per-host risk score** that raises an elevated-risk event when it crosses the threshold. **Hour-of-week robust baselines** (`[behavior]`, 168 buckets, median + MAD, `robust_baseline_min_samples`/`robust_baseline_k`) flag `behavior.baseline_spike` volume spikes without global mean/std drift; **online half-space forest ML** (`online_ml`, `behavior.ml_outlier`, pure Rust, fixed memory) scores flow feature vectors and alerts only on sustained high-score anomalies; opt-in **peer-group rarity** (`peer_rarity_enabled`, /24 or /64 peer buckets) flags `behavior.peer_outlier`. All ML/baseline detections emit non-blocking `behavior` events and fuse into entity risk.
 
 
 ## Correlation & incident scoring
@@ -175,6 +178,17 @@ Behavioral detections (beaconing, exfiltration, fan-out) are reported but **not*
 unless `response.block_on_behavior = true` — they need a warmed-up baseline before they are
 trustworthy enough to enforce on.
 
+### TCP RST reject
+
+When `response.reject_enabled = true` (and not in `--learn` or `--replay`), qualifying
+**High/Critical** `web_attack` / `ioc` / `sigma` events also trigger TCP RST+ACK packets
+in both directions using recent sequence numbers tracked per flow (sent from a raw
+`IPPROTO_RAW` socket). Reject-specific rails apply in addition to the never-block CIDR
+guards: `reject_per_source_per_min` (default 30), `reject_per_flow_max` (default 4 per 60s),
+and a global `reject_global_per_sec` token bucket (default 100/s). Every reject emits a
+`response.reject` audit event (`category = "response"`, never auto-blocked) and increments
+`phylax_rejects_total`.
+
 ## Operate
 
 - **Config**: TOML, unknown keys rejected. Start from [`phylax.toml.example`](phylax.toml.example).
@@ -185,6 +199,21 @@ trustworthy enough to enforce on.
   emitted for a tracked flow, a pcap with `pre_seconds` before and `post_seconds` after the
   trigger is written to `dir`, capped to `max_files` with oldest-first pruning. Trigger
   signatures and IPs appear in the filename (`phylax-<ts>-<sig>-<src>.pcap`).
+- **Suppressions** (`[[suppressions]]`): analyst rules with `signature_id` (exact, `prefix*`,
+  or `Any` when a CIDR/port is set), optional `src_cidr`, `dst_cidr`, `port`, and `log`.
+  Evaluated in the router before correlation, risk accounting and response actions; matching
+  events increment `phylax_events_suppressed_total` and are dropped, or emitted tagged
+  `[suppressed]` when `log = true`.
+- **Threat feed poller** (`[threat_feeds]`): `kind = "stix"` (STIX 2.1 bundles and TAXII 2.1
+  `objects` envelopes), `"misp"` (MISP `Attribute` arrays; respects `to_ids`/`expired`) or
+  `"plain"` (IP/CIDR/domain lines). Plain HTTP is fetched directly over TCP; HTTPS uses the
+  system `curl` binary with the auth header passed as an argument (never logged). Indicators
+  below `min_confidence` or past `valid_until`/`default_ttl_s` are skipped or expire.
+- **Rule-pack integrity** (`[integrity]`): when `enabled = true`, verifies a sha256sum-format
+  `manifest_path` covering every active `.conf` file in `[web.crs] rule_pack` (and listed Sigma
+  files if listed in the manifest) before startup load and on SIGHUP. Any hash mismatch or
+  uncovered `.conf` file falls back to built-in CRS rules, skips Sigma/YARA loads, and on SIGHUP
+  keeps all previously loaded rules. Cryptographic rule-pack signing is still future work.
 - **Passive DNS cache** (`[pdns]`): caches `ip -> [domain]` with clamped TTLs (`min_ttl_s`..`max_ttl_s`)
   and bounded tables (`max_entries`, `max_clients`, `max_domains`). `no_dns_lookup` is opt-in
   because hosts with hardcoded IPs trigger false positives.
@@ -197,12 +226,13 @@ Prometheus metrics include `phylax_crs_hits_total`, `phylax_sigma_hits_total`,
 `phylax_blocks_refused_total`, `phylax_behavior_entities`, `phylax_behavior_pairs`,
 `phylax_ioc_entries`, `phylax_active_blocks`, `phylax_stored_flows`, `phylax_event_drops_total`
 and `phylax_kernel_drops_total` (AF_PACKET `PACKET_STATISTICS` socket drops, also alerted once
-per minute as `sensor.kernel_drops`).
+per minute as `sensor.kernel_drops`), plus `phylax_events_suppressed_total` and `phylax_rejects_total`.
 
 ## Not yet
 
-Aya XDP kernel plane, HTTP/2 over TLS, inline reverse-proxy mode,
-rule-pack signing, STIX/MISP feed sync.
+Aya XDP kernel plane (`XDP_DROP` offload of IOC/blocked CIDRs), eBPF `libssl` TLS uprobes
+(HTTP/2 over TLS 1.3 / encrypted payload visibility), inline reverse-proxy mode, and
+cryptographic rule-pack signing (SHA-256 manifest verification is available via `[integrity]`).
 
 ## License
 

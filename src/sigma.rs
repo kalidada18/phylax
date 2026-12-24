@@ -723,9 +723,27 @@ fn set_kind(slot: &mut Option<CmpKind>, kind: CmpKind) -> Result<(), String> {
     }
 }
 
+
+/// Maps SigmaHQ network/DNS field names onto the canonical keys emitted by
+/// Phylax's protocol inspectors.
+fn canonical_sigma_field(field: &str) -> &str {
+    match field {
+        "qname" | "query_name" | "dns.query.name" | "dns.question.name" => "query",
+        "qtype" | "querytype" | "dns.question.type" | "record_type" => "query_type",
+        "dns.response.code" | "response_code" => "rcode",
+        "source_ip" | "source.ip" | "ip_src" | "client_ip" => "src_ip",
+        "destination_ip" | "dest_ip" | "destination.ip" | "ip_dst" | "server_ip" => "dst_ip",
+        "source_port" | "source.port" | "client_port" => "src_port",
+        "destination_port" | "destination.port" | "dest_port" | "server_port" => "dst_port",
+        "network.protocol" | "ip_protocol" | "ip_proto" => "protocol",
+        _ => field,
+    }
+}
+
 fn parse_field_check(key: &str, val: &Value) -> Result<FieldCheck, String> {
     let mut parts = key.split('|');
-    let field = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let raw_field = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let field = canonical_sigma_field(&raw_field).to_string();
     if field.is_empty() {
         return Err(format!("empty field name in '{}'", key));
     }
@@ -837,9 +855,6 @@ fn parse_selection(val: &Value) -> Result<Selection, String> {
 }
 
 const NON_HTTP_CATEGORIES: &[&str] = &[
-    "dns",
-    "firewall",
-    "network",
     "process_creation",
     "process_access",
     "image_load",
@@ -1710,15 +1725,45 @@ detection:
         let dir = tmp_dir("logsource");
         write_rule(
             &dir,
-            "dns.yml",
+            "proc.yml",
             r#"
-title: DNS rule
-id: dns-rule
+title: Process rule
+id: proc-rule
+logsource:
+  category: process_creation
+detection:
+  selection:
+    CommandLine|contains: 'powershell'
+  condition: selection
+"#,
+        );
+        write_rule(
+            &dir,
+            "dns_ok.yml",
+            r#"
+title: SigmaHQ DNS DGA probe
+id: dns-sigmahq-1
 logsource:
   category: dns
 detection:
   selection:
-    cs-method: GET
+    dns.query.name|endswith: '.xyz'
+    dns.question.type: A
+  condition: selection
+"#,
+        );
+        write_rule(
+            &dir,
+            "net_fw.yml",
+            r#"
+title: Suspicious outbound port from host
+id: net-fw-1
+logsource:
+  category: firewall
+detection:
+  selection:
+    dst_port: 4444
+    dst_ip: 198.51.100.0/24
   condition: selection
 "#,
         );
@@ -1750,8 +1795,18 @@ detection:
   condition: selection
 "#,
         );
-        let eng = SigmaEngine::from_config(&cfg_for(&dir, 0)).unwrap();
-        assert_eq!(eng.rule_count(), 2);
+        let mut eng = SigmaEngine::from_config(&cfg_for(&dir, 0)).unwrap();
+        assert_eq!(eng.rule_count(), 4, "process_creation skipped; dns + web + proxy + firewall loaded");
+
+        let mut dns_fields = HashMap::new();
+        dns_fields.insert("query".to_string(), "abcde12345.xyz".to_string());
+        dns_fields.insert("query_type".to_string(), "A".to_string());
+        assert!(eng.inspect_fields(&dns_fields).iter().any(|m| m.rule_id == "dns-sigmahq-1"));
+
+        let mut bad_dns = HashMap::new();
+        bad_dns.insert("query".to_string(), "example.com".to_string());
+        bad_dns.insert("query_type".to_string(), "A".to_string());
+        assert!(eng.inspect_fields(&bad_dns).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

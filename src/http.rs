@@ -144,12 +144,31 @@ pub fn parse_request(buf: &[u8], limits: &HttpLimits) -> ParseOutcome {
         if line.starts_with(' ') || line.starts_with('\t') {
             return close(920140, "Obsolete header line folding not allowed", Severity::High);
         }
-        let (name, value) = match line.split_once(':') {
-            Some((n, v)) => (n.trim(), v.trim()),
+        let (raw_name, raw_value) = match line.split_once(':') {
+            Some((n, v)) => (n, v),
             None => return close(920100, "Malformed header line", Severity::High),
         };
+        let name = raw_name.trim();
+        let value = raw_value.trim();
         if name.is_empty() {
             return close(920100, "Malformed header line", Severity::High);
+        }
+        let is_cl = name.eq_ignore_ascii_case("content-length");
+        let is_te = name.eq_ignore_ascii_case("transfer-encoding");
+        if is_cl || is_te {
+            if raw_name != name {
+                return close(920271, "Whitespace between framing header name and colon", Severity::High);
+            }
+            let after_sp_tab = raw_value.trim_start_matches([' ', '\t']);
+            if after_sp_tab.as_bytes().first().map(|b| b.is_ascii_control()).unwrap_or(false) {
+                return close(920272, "Control character prefix in framing header value", Severity::High);
+            }
+            if is_te {
+                let bare = raw_value.trim_matches([' ', '\t']);
+                if bare.to_ascii_lowercase().contains("chunked") && !bare.eq_ignore_ascii_case("chunked") {
+                    return close(920273, "Obfuscated Transfer-Encoding token containing 'chunked'", Severity::High);
+                }
+            }
         }
         headers.push((name.to_string(), value.to_string()));
     }
@@ -609,6 +628,25 @@ mod tests {
     fn rejects_unsupported_transfer_encoding() {
         let raw = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n";
         assert_eq!(close_id(parse_request(raw, &HttpLimits::default())), 920170);
+    }
+
+    #[test]
+    fn detects_obfuscated_framing_headers_desync() {
+        // Space before colon on Transfer-Encoding without CL (proxy may ignore it -> CL.TE).
+        let r1 = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(close_id(parse_request(r1, &HttpLimits::default())), 920271);
+        // Vertical tab before 'chunked' (trim() would otherwise hide it).
+        let r2 = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: \x0bchunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(close_id(parse_request(r2, &HttpLimits::default())), 920272);
+        // Non-standard token containing 'chunked'.
+        let r3 = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: xchunked\r\n\r\n";
+        assert_eq!(close_id(parse_request(r3, &HttpLimits::default())), 920273);
+        // CL with space before colon.
+        let r4 = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello";
+        assert_eq!(close_id(parse_request(r4, &HttpLimits::default())), 920271);
+        // Normal TE header still works.
+        let ok = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        assert!(matches!(parse_request(ok, &HttpLimits::default()), ParseOutcome::Complete { .. }));
     }
 
     #[test]

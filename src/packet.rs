@@ -24,12 +24,14 @@ pub fn parse_frame(frame: &[u8]) -> Option<PacketInfo<'_>> {
     }
     let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
     let mut off = 14;
-    if ethertype == 0x8100 {
-        if frame.len() < 18 {
+    let mut vlan_tags = 0;
+    while is_vlan_ethertype(ethertype) {
+        if vlan_tags >= 4 || frame.len() < off + 4 {
             return None;
         }
-        ethertype = u16::from_be_bytes([frame[16], frame[17]]);
-        off = 18;
+        ethertype = u16::from_be_bytes([frame[off + 2], frame[off + 3]]);
+        off += 4;
+        vlan_tags += 1;
     }
     match ethertype {
         0x0800 => parse_ipv4(&frame[off..]),
@@ -38,7 +40,30 @@ pub fn parse_frame(frame: &[u8]) -> Option<PacketInfo<'_>> {
     }
 }
 
-fn parse_ipv4(l3: &[u8]) -> Option<PacketInfo<'_>> {
+pub fn is_vlan_ethertype(ethertype: u16) -> bool {
+    matches!(ethertype, 0x8100 | 0x88A8 | 0x9100)
+}
+
+/// Strips up to 4 VLAN tags and returns `(ethertype, l3_offset)`.
+pub fn strip_vlan_tags(frame: &[u8]) -> Option<(u16, usize)> {
+    if frame.len() < 14 {
+        return None;
+    }
+    let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let mut off = 14usize;
+    let mut tags = 0;
+    while is_vlan_ethertype(ethertype) {
+        if tags >= 4 || frame.len() < off + 4 {
+            return None;
+        }
+        ethertype = u16::from_be_bytes([frame[off + 2], frame[off + 3]]);
+        off += 4;
+        tags += 1;
+    }
+    Some((ethertype, off))
+}
+
+pub(crate) fn parse_ipv4(l3: &[u8]) -> Option<PacketInfo<'_>> {
     if l3.len() < 20 || l3[0] >> 4 != 4 {
         return None;
     }
@@ -50,13 +75,75 @@ fn parse_ipv4(l3: &[u8]) -> Option<PacketInfo<'_>> {
     if total_len < ihl {
         return None;
     }
+    let frag_word = u16::from_be_bytes([l3[6], l3[7]]);
+    if frag_word & 0x3fff != 0 {
+        // Non-first fragment or more-fragments flag set: handled by FrameDecoder.
+        return None;
+    }
     let src = IpAddr::V4(Ipv4Addr::new(l3[12], l3[13], l3[14], l3[15]));
     let dst = IpAddr::V4(Ipv4Addr::new(l3[16], l3[17], l3[18], l3[19]));
     let l4 = &l3[ihl..total_len.min(l3.len())];
     parse_l4(src, dst, l3[9], l4, total_len as u32)
 }
 
-fn parse_ipv6(l3: &[u8]) -> Option<PacketInfo<'_>> {
+/// Walks IPv6 extension headers and returns `(next_l4_proto, l4_offset, end_offset)`.
+/// Returns None on truncated headers or non-atomic fragments. Max 8 headers.
+pub fn walk_ipv6_headers(l3: &[u8]) -> Option<(u8, usize, usize)> {
+    if l3.len() < 40 || l3[0] >> 4 != 6 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([l3[4], l3[5]]) as usize;
+    let end = (40 + payload_len).min(l3.len());
+    if end < 40 {
+        return None;
+    }
+    let mut nh = l3[6];
+    let mut off = 40usize;
+    for _ in 0..8 {
+        match nh {
+            0 | 43 | 60 => {
+                if off + 2 > end {
+                    return None;
+                }
+                let next = l3[off];
+                let hlen = (l3[off + 1] as usize + 1) * 8;
+                if hlen < 8 || off + hlen > end {
+                    return None;
+                }
+                nh = next;
+                off += hlen;
+            }
+            51 => {
+                if off + 2 > end {
+                    return None;
+                }
+                let next = l3[off];
+                let hlen = (l3[off + 1] as usize + 2) * 4;
+                if hlen < 8 || off + hlen > end {
+                    return None;
+                }
+                nh = next;
+                off += hlen;
+            }
+            44 => {
+                if off + 8 > end {
+                    return None;
+                }
+                let next = l3[off];
+                let fw = u16::from_be_bytes([l3[off + 2], l3[off + 3]]);
+                if (fw & 0xfff8) != 0 || (fw & 1) != 0 {
+                    return None;
+                }
+                nh = next;
+                off += 8;
+            }
+            _ => break,
+        }
+    }
+    Some((nh, off, end))
+}
+
+pub(crate) fn parse_ipv6(l3: &[u8]) -> Option<PacketInfo<'_>> {
     if l3.len() < 40 || l3[0] >> 4 != 6 {
         return None;
     }
@@ -68,11 +155,12 @@ fn parse_ipv6(l3: &[u8]) -> Option<PacketInfo<'_>> {
     d.copy_from_slice(&l3[24..40]);
     let src = IpAddr::V6(Ipv6Addr::from(s));
     let dst = IpAddr::V6(Ipv6Addr::from(d));
-    let l4 = &l3[40..total_len.min(l3.len())];
-    parse_l4(src, dst, l3[6], l4, total_len as u32)
+    let (proto, off, end) = walk_ipv6_headers(l3)?;
+    let l4 = &l3[off..end];
+    parse_l4(src, dst, proto, l4, total_len as u32)
 }
 
-fn parse_l4(src: IpAddr, dst: IpAddr, proto: u8, l4: &[u8], len: u32) -> Option<PacketInfo<'_>> {
+pub fn parse_l4(src: IpAddr, dst: IpAddr, proto: u8, l4: &[u8], len: u32) -> Option<PacketInfo<'_>> {
     let (sport, dport, tcp_seq, tcp_flags, payload) = match proto {
         6 => {
             if l4.len() < 20 {
@@ -196,6 +284,59 @@ mod tests {
         assert_eq!(p.tcp_seq, None);
         assert_eq!(p.tcp_flags, 0);
         assert_eq!(p.payload, b"abc");
+    }
+
+    #[test]
+    fn parses_multiple_vlan_tags_and_ipv6_extensions() {
+        let base = ipv4_tcp();
+        let mut f = base[..12].to_vec();
+        for tpid in [0x88A8u16, 0x8100, 0x8100, 0x9100] {
+            f.extend_from_slice(&tpid.to_be_bytes());
+            f.extend_from_slice(&[0, 7]);
+        }
+        f.extend_from_slice(&0x0800u16.to_be_bytes());
+        f.extend_from_slice(&base[14..]);
+        let p = parse_frame(&f).unwrap();
+        assert_eq!(p.key.dport, 80);
+        assert_eq!(p.payload, b"hello");
+
+        // 5 tags must be rejected
+        let mut f5 = base[..12].to_vec();
+        for _ in 0..5 {
+            f5.extend_from_slice(&0x8100u16.to_be_bytes());
+            f5.extend_from_slice(&[0, 7]);
+        }
+        f5.extend_from_slice(&0x0800u16.to_be_bytes());
+        f5.extend_from_slice(&base[14..]);
+        assert!(parse_frame(&f5).is_none());
+
+        // IPv6 with Hop-by-Hop (8B) + Destination Options (8B) then TCP
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        v6[6] = 0; // hop-by-hop
+        v6[8] = 0x20;
+        v6[24] = 0x20;
+        v6[39] = 1;
+        let mut hbh = vec![60u8, 0]; // next = dest opts (60), len = (0+1)*8 = 8
+        hbh.extend_from_slice(&[0u8; 6]);
+        let mut dopt = vec![6u8, 0]; // next = TCP (6)
+        dopt.extend_from_slice(&[0u8; 6]);
+        let mut tcp = vec![0u8; 20];
+        tcp[0..2].copy_from_slice(&1111u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = 0x02;
+        v6.extend_from_slice(&hbh);
+        v6.extend_from_slice(&dopt);
+        v6.extend_from_slice(&tcp);
+        v6.extend_from_slice(b"tls");
+        let plen = (v6.len() - 40) as u16;
+        v6[4..6].copy_from_slice(&plen.to_be_bytes());
+        let eth_v6 = eth(0x86DD, &v6);
+        let pkt = parse_frame(&eth_v6).unwrap();
+        assert_eq!(pkt.key.proto, 6);
+        assert_eq!(pkt.key.dport, 443);
+        assert_eq!(pkt.payload, b"tls");
     }
 
     #[test]

@@ -507,3 +507,314 @@ mod tests {
         assert!(b.unblock(ip("8.8.8.8")).is_ok());
     }
 }
+
+pub trait RejectBackend: Send {
+    fn send_rst(&mut self, src: IpAddr, dst: IpAddr, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8) -> Result<(), String>;
+}
+
+pub struct RawRejectBackend {
+    dry_run: bool,
+    fd: Option<i32>,
+}
+
+impl RawRejectBackend {
+    pub fn new(dry_run: bool) -> Self {
+        Self { dry_run, fd: None }
+    }
+
+    fn socket_fd(&mut self) -> Result<i32, String> {
+        if let Some(fd) = self.fd {
+            return Ok(fd);
+        }
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW | libc::SOCK_NONBLOCK, libc::IPPROTO_RAW) };
+        if fd < 0 {
+            return Err(format!("raw socket failed: {}", io::Error::last_os_error()));
+        }
+        self.fd = Some(fd);
+        Ok(fd)
+    }
+}
+
+impl Drop for RawRejectBackend {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd {
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
+impl RejectBackend for RawRejectBackend {
+    fn send_rst(&mut self, src: IpAddr, dst: IpAddr, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8) -> Result<(), String> {
+        let (IpAddr::V4(src4), IpAddr::V4(dst4)) = (src, dst) else {
+            return Ok(());
+        };
+        let pkt = build_tcp_rst(src4, dst4, sport, dport, seq, ack, flags);
+        if self.dry_run {
+            eprintln!("phylax: reject (dry-run): RST {}:{} -> {}:{}", src, sport, dst, dport);
+            return Ok(());
+        }
+        let fd = self.socket_fd()?;
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_port = dport.to_be();
+        sa.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(dst4.octets()) };
+        let n = unsafe {
+            libc::sendto(
+                fd,
+                pkt.as_ptr() as *const libc::c_void,
+                pkt.len(),
+                0,
+                &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if n == pkt.len() as isize {
+            Ok(())
+        } else {
+            Err(format!("sendto RST failed: {}", io::Error::last_os_error()))
+        }
+    }
+}
+
+fn checksum(buf: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in buf.chunks(2) {
+        let w = if chunk.len() == 2 { u16::from_be_bytes([chunk[0], chunk[1]]) } else { (chunk[0] as u16) << 8 };
+        sum += w as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Builds a 20-byte IPv4 + 20-byte TCP header RST segment (no L2 header).
+pub fn build_tcp_rst(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8) -> [u8; 40] {
+    let mut p = [0u8; 40];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&40u16.to_be_bytes());
+    p[8] = 64;
+    p[9] = 6;
+    p[12..16].copy_from_slice(&src.octets());
+    p[16..20].copy_from_slice(&dst.octets());
+    let ip_ck = checksum(&p[..20]);
+    p[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+
+    p[20..22].copy_from_slice(&sport.to_be_bytes());
+    p[22..24].copy_from_slice(&dport.to_be_bytes());
+    p[24..28].copy_from_slice(&seq.to_be_bytes());
+    p[28..32].copy_from_slice(&ack.to_be_bytes());
+    p[32] = 0x50;
+    p[33] = flags;
+
+    let mut pseudo = Vec::with_capacity(32);
+    pseudo.extend_from_slice(&src.octets());
+    pseudo.extend_from_slice(&dst.octets());
+    pseudo.extend_from_slice(&[0, 6, 0, 20]);
+    pseudo.extend_from_slice(&p[20..40]);
+    let tcp_ck = checksum(&pseudo);
+    p[36..38].copy_from_slice(&tcp_ck.to_be_bytes());
+    p
+}
+
+pub struct RejectController {
+    cfg: ResponseConfig,
+    backend: Box<dyn RejectBackend>,
+    per_source: HashMap<IpAddr, (Instant, u32)>,
+    per_flow: HashMap<FlowKey, (Instant, u32)>,
+    global_tokens: f64,
+    global_last: Instant,
+}
+
+impl RejectController {
+    pub fn new(cfg: ResponseConfig, backend: Box<dyn RejectBackend>) -> Self {
+        let initial_tokens = cfg.reject_global_per_sec as f64;
+        Self {
+            cfg,
+            backend,
+            per_source: HashMap::new(),
+            per_flow: HashMap::new(),
+            global_tokens: initial_tokens,
+            global_last: Instant::now(),
+        }
+    }
+
+    fn allow_window_ip(map: &mut HashMap<IpAddr, (Instant, u32)>, ip: IpAddr, limit: u32, now: Instant) -> bool {
+        if limit == 0 {
+            return false;
+        }
+        if let Some((start, count)) = map.get_mut(&ip) {
+            if now.duration_since(*start) < Duration::from_secs(60) {
+                if *count >= limit {
+                    return false;
+                }
+                *count += 1;
+                return true;
+            }
+        }
+        if map.len() >= 4096 {
+            map.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+        }
+        map.insert(ip, (now, 1));
+        true
+    }
+
+    fn allow_window_flow(map: &mut HashMap<FlowKey, (Instant, u32)>, k: FlowKey, limit: u32, now: Instant) -> bool {
+        if limit == 0 {
+            return false;
+        }
+        if let Some((start, count)) = map.get_mut(&k) {
+            if now.duration_since(*start) < Duration::from_secs(60) {
+                if *count >= limit {
+                    return false;
+                }
+                *count += 1;
+                return true;
+            }
+        }
+        if map.len() >= 4096 {
+            map.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+        }
+        map.insert(k, (now, 1));
+        true
+    }
+
+    /// Sends TCP RST toward both ends of an attack TCP connection. Strictly
+    /// limited to High/Critical web_attack/ioc/sigma events, never behavioral,
+    /// protocol-abuse or low-severity alerts, and never to reserved addresses.
+    pub fn on_event(
+        &mut self,
+        key: &FlowKey,
+        severity: Severity,
+        category: &str,
+        next_seq_fwd: Option<u32>,
+        next_seq_rev: Option<u32>,
+        sink: &mut EventSink,
+        refused: &std::sync::atomic::AtomicU64,
+    ) -> bool {
+        if !self.cfg.reject_enabled || key.proto != 6 {
+            return false;
+        }
+        if !matches!(category, "web_attack" | "ioc" | "sigma") {
+            return false;
+        }
+        if !matches!(severity, Severity::High | Severity::Critical) {
+            return false;
+        }
+        if is_reserved(key.src) || is_reserved(key.dst) {
+            return false;
+        }
+        let now = Instant::now();
+        if !Self::allow_window_ip(&mut self.per_source, key.src, self.cfg.reject_per_source_per_min, now)
+            || !Self::allow_window_flow(&mut self.per_flow, *key, self.cfg.reject_per_flow_max, now)
+        {
+            refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        let rate = self.cfg.reject_global_per_sec as f64;
+        let elapsed = now.duration_since(self.global_last).as_secs_f64();
+        self.global_last = now;
+        self.global_tokens = (self.global_tokens + elapsed * rate).min(rate.max(1.0));
+        if rate <= 0.0 || self.global_tokens < 1.0 {
+            refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        self.global_tokens -= 1.0;
+
+        let mut sent = 0usize;
+        if let (Some(seq), Some(ack)) = (next_seq_rev, next_seq_fwd) {
+            if self.backend.send_rst(key.dst, key.src, key.dport, key.sport, seq, ack, 0x14).is_ok() {
+                sent += 1;
+            }
+        }
+        if let (Some(seq), Some(ack)) = (next_seq_fwd, next_seq_rev) {
+            if self.backend.send_rst(key.src, key.dst, key.sport, key.dport, seq, ack, 0x14).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent == 0 {
+            return false;
+        }
+        let mut ev = response_event(key.src, Severity::High, "response.reject", format!("Sent TCP RST for flow {}:{} -> {}:{} ({}/{:?})", key.src, key.sport, key.dst, key.dport, category, severity));
+        ev.dst = key.dst;
+        ev.sport = key.sport;
+        ev.dport = key.dport;
+        ev.proto = 6;
+        sink.emit(ev);
+        true
+    }
+}
+
+#[cfg(test)]
+mod reject_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct MockReject {
+        calls: Arc<Mutex<Vec<(IpAddr, IpAddr, u16, u16)>>>,
+    }
+    impl RejectBackend for MockReject {
+        fn send_rst(&mut self, src: IpAddr, dst: IpAddr, sport: u16, dport: u16, _seq: u32, _ack: u32, _flags: u8) -> Result<(), String> {
+            self.calls.lock().unwrap().push((src, dst, sport, dport));
+            Ok(())
+        }
+    }
+
+    fn tcp_key(src_last: u8, dport: u16) -> FlowKey {
+        FlowKey {
+            src: IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, src_last)),
+            dst: IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5)),
+            sport: 45000,
+            dport,
+            proto: 6,
+        }
+    }
+
+    #[test]
+    fn rst_packet_checksums_and_headers_valid() {
+        let src = std::net::Ipv4Addr::new(10, 0, 0, 5);
+        let dst = std::net::Ipv4Addr::new(203, 0, 113, 9);
+        let p = build_tcp_rst(src, dst, 443, 51234, 0x11223344, 0x55667788, 0x14);
+        assert_eq!(p.len(), 40);
+        assert_eq!(p[0], 0x45);
+        assert_eq!(u16::from_be_bytes([p[2], p[3]]), 40);
+        assert_eq!(p[9], 6);
+        assert_eq!(p[20..22], 443u16.to_be_bytes());
+        assert_eq!(p[22..24], 51234u16.to_be_bytes());
+        assert_eq!(p[32], 0x50);
+        assert_eq!(p[33], 0x14);
+        assert_eq!(checksum(&p[..20]), 0);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&p[12..20]);
+        pseudo.extend_from_slice(&[0, 6, 0, 20]);
+        pseudo.extend_from_slice(&p[20..40]);
+        assert_eq!(checksum(&pseudo), 0);
+    }
+
+    #[test]
+    fn reject_respects_severity_category_and_rails() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let cfg = ResponseConfig {
+            reject_enabled: true,
+            reject_per_source_per_min: 1,
+            reject_per_flow_max: 4,
+            reject_global_per_sec: 100,
+            ..Default::default()
+        };
+        let mut rc = RejectController::new(cfg.clone(), Box::new(MockReject { calls: calls.clone() }));
+        let refused = std::sync::atomic::AtomicU64::new(0);
+        let mut sink = EventSink::new(Duration::from_millis(100), "h".into(), "v".into(), "p".into());
+        let k = tcp_key(9, 443);
+        assert!(rc.on_event(&k, Severity::High, "web_attack", Some(10), Some(20), &mut sink, &refused));
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(!rc.on_event(&k, Severity::Medium, "web_attack", Some(10), Some(20), &mut sink, &refused));
+        assert!(!rc.on_event(&k, Severity::Critical, "behavior", Some(10), Some(20), &mut sink, &refused));
+        assert!(!rc.on_event(&k, Severity::Critical, "protocol_abuse", Some(10), Some(20), &mut sink, &refused));
+        assert!(!rc.on_event(&k, Severity::High, "ioc", Some(10), Some(20), &mut sink, &refused));
+        assert_eq!(refused.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let cfg_off = ResponseConfig { reject_enabled: false, ..cfg };
+        let mut rc_off = RejectController::new(cfg_off, Box::new(MockReject { calls: calls.clone() }));
+        assert!(!rc_off.on_event(&k, Severity::Critical, "web_attack", Some(1), Some(1), &mut sink, &refused));
+    }
+}

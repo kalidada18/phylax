@@ -569,3 +569,38 @@ fn yara_pack_loads_and_scans() {
         .any(|h| h.rule == "phylax_log4shell_jndi"));
     assert!(eng.scan(b"hello world").is_empty());
 }
+
+#[test]
+fn ssrf_obfuscated_ip_literals_detected() {
+    let engine = pack_engine();
+    for uri in [
+        "http://0xa9fea9fe/latest/meta-data/",
+        "http://2852036454/latest/meta-data/",
+        "http://169.254.43518/",
+        "http://0x7f000001/admin",
+        "http://2130706433:8080/admin",
+        "http://[::ffff:a9fe:a9fe]/",
+        "http://user@0x7f000001:8080/",
+    ] {
+        let r = req("GET", uri, &[], b"");
+        let v = engine.inspect(&r);
+        assert!(
+            v.matches.iter().any(|m| m.rule_id == 750051),
+            "750051 did not fire for {}: {:?}",
+            uri, v.matches
+        );
+    }
+    for uri in [
+        "http://example.com/article/12345",
+        "/orders?order_id=2130706433",
+        "http://192.0.2.55/public",
+    ] {
+        let r = req("GET", uri, &[], b"");
+        let v = engine.inspect(&r);
+        assert!(
+            !v.matches.iter().any(|m| m.rule_id == 750051),
+            "750051 false positive on {}: {:?}",
+            uri, v.matches
+        );
+    }
+}
