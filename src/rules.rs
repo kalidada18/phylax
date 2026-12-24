@@ -371,6 +371,10 @@ impl Operator {
                 let parsed = trimmed
                     .parse::<IpAddr>()
                     .ok()
+                    .map(|ip| match ip {
+                        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+                        other => other,
+                    })
                     .or_else(|| normalize_ip_literal(trimmed).map(IpAddr::V4));
                 match parsed {
                     Some(ip) => nets.iter().any(|(net, prefix)| cidr_contains(*net, *prefix, ip)),
@@ -1762,7 +1766,7 @@ fn hex_encode(input: &str) -> String {
 }
 
 /// Parses an obfuscated IPv4 literal. Returns `(ipv4, is_bare_decimal)` where
-/// `is_bare_decimal` is true for single-part decimal forms like `2852036454`.
+/// `is_bare_decimal` is true for single-part decimal forms like `2852039166`.
 fn parse_obfuscated_ipv4(s: &str) -> Option<(std::net::Ipv4Addr, bool)> {
     let s = s.trim();
     if s.is_empty() {
@@ -1782,8 +1786,7 @@ fn parse_obfuscated_ipv4(s: &str) -> Option<(std::net::Ipv4Addr, bool)> {
         return None;
     }
     let mut vals: Vec<u64> = Vec::with_capacity(parts.len());
-    let mut any_non_decimal = parts.len() > 1;
-    for (i, p) in parts.iter().enumerate() {
+    for p in parts.iter() {
         let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
             if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
@@ -1801,7 +1804,6 @@ fn parse_obfuscated_ipv4(s: &str) -> Option<(std::net::Ipv4Addr, bool)> {
             u64::from_str_radix(p, 10).ok()?
         };
         vals.push(v);
-        let _ = i;
     }
     let n = vals.len();
     let last_max: u64 = match n {
@@ -1823,11 +1825,10 @@ fn parse_obfuscated_ipv4(s: &str) -> Option<(std::net::Ipv4Addr, bool)> {
         acc |= (v as u32) << (8 * (3 - i));
     }
     acc |= vals[n - 1] as u32;
-    if n == 1 {
-        // Leading-zero single-part was parsed as octal above.
-        any_non_decimal = parts[0].starts_with('0');
-    }
-    Some((std::net::Ipv4Addr::from(acc), !any_non_decimal))
+    // Only plain decimal u32 strings (no 0x prefix, no leading zero) are ambiguous
+    // with ordinary numbers; hex and dotted forms are always converted.
+    let bare_dec = n == 1 && !parts[0].starts_with('0');
+    Some((std::net::Ipv4Addr::from(acc), bare_dec))
 }
 
 pub fn normalize_ip_literal(s: &str) -> Option<std::net::Ipv4Addr> {
@@ -3363,7 +3364,7 @@ SecRule TX:LEAK_THRESHOLD "@ge 4" "id:900100,phase:4,msg:'threshold reached',sev
 
     #[test]
     fn normalize_ip_handles_obfuscated_literals() {
-        assert_eq!(normalize_ip_literal("2852036454").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
+        assert_eq!(normalize_ip_literal("2852039166").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
         assert_eq!(normalize_ip_literal("0xa9fea9fe").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
         assert_eq!(normalize_ip_literal("0xa9.0xfe.0xa9.0xfe").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
         assert_eq!(normalize_ip_literal("0251.0376.0251.0376").map(|v| v.to_string()), Some("169.254.169.254".to_string()));
@@ -3378,10 +3379,10 @@ SecRule TX:LEAK_THRESHOLD "@ge 4" "id:900100,phase:4,msg:'threshold reached',sev
 
         let t = transform_from_str("normalizeIp").unwrap();
         assert_eq!(t.apply("http://0xa9fea9fe/latest/meta-data"), "http://169.254.169.254/latest/meta-data");
-        assert_eq!(t.apply("http://2852036454/latest"), "http://169.254.169.254/latest");
+        assert_eq!(t.apply("http://2852039166/latest"), "http://169.254.169.254/latest");
         assert_eq!(t.apply("http://[::ffff:a9fe:a9fe]/"), "http://[169.254.169.254]/");
         // Bare numeric query parameter is NOT rewritten (no false positive on order IDs).
-        assert_eq!(t.apply("order_id=2852036454&port=080"), "order_id=2852036454&port=080");
+        assert_eq!(t.apply("order_id=2852039166&port=080"), "order_id=2852039166&port=080");
     }
 
     #[test]
@@ -3389,7 +3390,7 @@ SecRule TX:LEAK_THRESHOLD "@ge 4" "id:900100,phase:4,msg:'threshold reached',sev
         let nets = vec![("169.254.0.0".parse::<IpAddr>().unwrap(), 16u8)];
         let op = Operator::IpMatch(nets);
         assert!(op.matches("0xa9fea9fe", &HashMap::new()));
-        assert!(op.matches(" 2852036454 ", &HashMap::new()));
+        assert!(op.matches(" 2852039166 ", &HashMap::new()));
         assert!(op.matches("::ffff:a9fe:a9fe", &HashMap::new()));
         assert!(!op.matches("0x08080808", &HashMap::new()));
         assert!(!op.matches("plain-text", &HashMap::new()));

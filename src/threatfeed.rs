@@ -613,7 +613,9 @@ mod tests {
           ]
         }"#;
         let items = parse_stix_indicators(body, 3600, 1_700_000_000_000).unwrap();
-        assert_eq!(items.len(), 2, "expired indicator should be skipped, got {:?}", items);
+        assert_eq!(items.len(), 3, "expired indicator should be skipped, got {:?}", items);
+        let low = items.iter().find(|i| i.indicator == "198.51.100.9").unwrap();
+        assert_eq!(low.confidence, Some(10), "low-confidence IOC parsed with confidence for poller min_confidence filter");
         let ip = items.iter().find(|i| i.indicator == "203.0.113.77").unwrap();
         assert_eq!(ip.confidence, Some(85));
         assert_eq!(ip.technique.as_deref(), Some("T1071"));

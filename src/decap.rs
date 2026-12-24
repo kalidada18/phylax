@@ -85,7 +85,7 @@ fn fragment_view(frame: &[u8]) -> Option<FragmentView<'_>> {
             dst,
             proto: l3[9],
             id: be16(&l3[4..6]) as u32,
-            offset: ((fw >> 3) as usize) * 8,
+            offset: ((fw & 0x1fff) as usize) * 8,
             more: (fw & 0x2000) != 0,
             data: &l3[ihl..end],
         });
@@ -140,7 +140,7 @@ fn fragment_view(frame: &[u8]) -> Option<FragmentView<'_>> {
                         dst: IpAddr::V6(Ipv6Addr::from(d)),
                         proto: next,
                         id,
-                        offset: (((fw & 0xfff8) as usize) >> 3) * 8,
+                        offset: (fw & 0xfff8) as usize,
                         more: (fw & 1) != 0,
                         data: &l3[pos + 8..end],
                     });
@@ -608,7 +608,7 @@ mod tests {
         let mut inner = eth(0x0800, &{
             let mut ip = vec![0u8; 20];
             ip[0] = 0x45;
-            ip[2..4].copy_from_slice(&45u16.to_be_bytes());
+            ip[2..4].copy_from_slice(&50u16.to_be_bytes());
             ip[9] = 6;
             ip[12..16].copy_from_slice(&[192, 168, 1, 10]);
             ip[16..20].copy_from_slice(&[192, 168, 1, 20]);

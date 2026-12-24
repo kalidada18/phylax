@@ -218,7 +218,9 @@ mod tests {
         for i in 0..20 {
             trained.push(10_000.0 + (i % 5) as f64 * 100.0);
         }
-        assert!(!is_mad_outlier(12_000.0, &trained, 16, 4.0));
+        // median 10200, MAD 100 -> threshold = 10200 + 4*1.4826*100 = 10793.04
+        assert!(!is_mad_outlier(10_500.0, &trained, 16, 4.0));
+        assert!(is_mad_outlier(11_000.0, &trained, 16, 4.0));
         assert!(is_mad_outlier(500_000.0, &trained, 16, 4.0));
         let (m, mad) = median_and_mad(&[1.0, 2.0, 3.0, 4.0, 1000.0]);
         assert_eq!(m, 3.0);
@@ -232,11 +234,12 @@ mod tests {
         let ip: IpAddr = "10.0.0.5".parse().unwrap();
         let t0: u64 = 100 * 3_600_000;
         let mut fired = 0;
+        let week_ms: u64 = 7 * 86_400_000;
         for i in 0..8u64 {
-            fired += rb.observe(ip, 443, 1_000_000 + (i % 2) * 50_000, t0 + i * 86_400_000, &cfg).len();
+            fired += rb.observe(ip, 443, 1_000_000 + (i % 2) * 50_000, t0 + i * week_ms, &cfg).len();
         }
         assert_eq!(fired, 0, "warmup period must not alert");
-        let spike = rb.observe(ip, 443, 50_000_000, t0 + 8 * 86_400_000, &cfg);
+        let spike = rb.observe(ip, 443, 50_000_000, t0 + 8 * week_ms, &cfg);
         assert_eq!(spike.len(), 1);
         assert_eq!(spike[0].signature_id, "behavior.baseline_spike");
 

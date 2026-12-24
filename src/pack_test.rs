@@ -575,7 +575,7 @@ fn ssrf_obfuscated_ip_literals_detected() {
     let engine = pack_engine();
     for uri in [
         "http://0xa9fea9fe/latest/meta-data/",
-        "http://2852036454/latest/meta-data/",
+        "http://2852039166/latest/meta-data/",
         "http://169.254.43518/",
         "http://0x7f000001/admin",
         "http://2130706433:8080/admin",
