@@ -259,12 +259,12 @@ pub(crate) fn build_targets(req: &HttpRequest) -> Vec<Target> {
     // extension ("index.php"). The CRS matches restricted file paths and
     // restricted extensions against them.
     let filename = req.path.clone();
-    push_target(&mut out, &mut seen, "REQUEST_FILENAME", None, filename);
     let basename = filename
         .rsplit('/')
         .next()
         .unwrap_or("")
         .to_string();
+    push_target(&mut out, &mut seen, "REQUEST_FILENAME", None, filename);
     push_target(&mut out, &mut seen, "REQUEST_BASENAME", None, basename);
 
     let query = req.query.strip_prefix('?').unwrap_or(req.query.as_str());

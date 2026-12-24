@@ -10,6 +10,7 @@
 //! oldest-first eviction, matching the invariant of the other engines.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -225,8 +226,17 @@ impl BehaviorEngine {
         let fanout_window = Duration::from_secs(self.cfg.fanout_window_s);
         let fanout_min_peers = self.cfg.fanout_min_peers;
         let window_s = self.cfg.fanout_window_s;
+        let beacon_min_conns = self.cfg.beacon_min_conns;
+        let (beacon_min_intervals, beacon_min_ms, beacon_max_ms, beacon_max_cv) = (
+            self.cfg.beacon_min_intervals,
+            self.cfg.beacon_min_interval_ms,
+            self.cfg.beacon_max_interval_ms,
+            self.cfg.beacon_max_cv,
+        );
 
-        {
+        // Entity state is mutated through one short borrow; alerts are raised
+        // after it ends, because `raise` needs `&mut self` too.
+        let (new_peer, new_service, prior_peers, prior_services, window_peers, fanout_now) = {
             let entity = self.entity_mut(initiator, now, peer_cap, service_cap);
             entity.last_seen = now;
 
@@ -242,53 +252,62 @@ impl BehaviorEngine {
             let prior_services = entity.services.len();
             let new_peer = entity.peers.insert(peer);
             let new_service = entity.services.insert((peer, dport));
-
-            if new_peer && prior_peers >= rarity_min_peers {
-                self.raise(
-                    initiator,
-                    SIG_NEW_DESTINATION,
-                    format!(
-                        "First-seen destination {} from {} ({} previously known peers)",
-                        peer, initiator, prior_peers
-                    ),
-                    Severity::Low,
-                    Some("T1071"),
-                    RISK_NEW_DESTINATION,
-                    &mut hits,
-                );
-            }
-            if new_service && prior_services >= rarity_min_services {
-                self.raise(
-                    initiator,
-                    SIG_NEW_SERVICE,
-                    format!("First-seen service {}:{} from {}", peer, dport, initiator),
-                    Severity::Low,
-                    Some("T1571"),
-                    RISK_NEW_SERVICE,
-                    &mut hits,
-                );
-            }
-
             entity.window_peers.insert(peer);
             // One fan-out alert per window per host: a scan touching 500
             // destinations is one incident, not 500.
-            if entity.window_peers.len() >= fanout_min_peers && !entity.fanout_alerted {
+            let fanout_now =
+                entity.window_peers.len() >= fanout_min_peers && !entity.fanout_alerted;
+            if fanout_now {
                 entity.fanout_alerted = true;
-                self.raise(
-                    initiator,
-                    SIG_FANOUT,
-                    format!(
-                        "Recon fan-out: {} contacted {} distinct destinations in {}s",
-                        initiator,
-                        entity.window_peers.len(),
-                        window_s
-                    ),
-                    Severity::Medium,
-                    Some("T1046"),
-                    RISK_FANOUT,
-                    &mut hits,
-                );
             }
+            (
+                new_peer,
+                new_service,
+                prior_peers,
+                prior_services,
+                entity.window_peers.len(),
+                fanout_now,
+            )
+        };
+
+        if new_peer && prior_peers >= rarity_min_peers {
+            self.raise(
+                initiator,
+                SIG_NEW_DESTINATION,
+                format!(
+                    "First-seen destination {} from {} ({} previously known peers)",
+                    peer, initiator, prior_peers
+                ),
+                Severity::Low,
+                Some("T1071"),
+                RISK_NEW_DESTINATION,
+                &mut hits,
+            );
+        }
+        if new_service && prior_services >= rarity_min_services {
+            self.raise(
+                initiator,
+                SIG_NEW_SERVICE,
+                format!("First-seen service {}:{} from {}", peer, dport, initiator),
+                Severity::Low,
+                Some("T1571"),
+                RISK_NEW_SERVICE,
+                &mut hits,
+            );
+        }
+        if fanout_now {
+            self.raise(
+                initiator,
+                SIG_FANOUT,
+                format!(
+                    "Recon fan-out: {} contacted {} distinct destinations in {}s",
+                    initiator, window_peers, window_s
+                ),
+                Severity::Medium,
+                Some("T1046"),
+                RISK_FANOUT,
+                &mut hits,
+            );
         }
 
         // Beaconing analysis over the (initiator, peer) connection series.
@@ -304,12 +323,17 @@ impl BehaviorEngine {
                 }
             }
             pair.last_conn = Some(now);
-            let min_conns = self.cfg.beacon_min_conns;
-            if pair.conns < min_conns || pair.beacon_alerted {
+            if pair.conns < beacon_min_conns || pair.beacon_alerted {
                 None
             } else {
-                periodic(&pair.intervals, &self.cfg)
-                    .map(|(mean_ms, cv)| (pair.conns, mean_ms, cv))
+                periodic(
+                    &pair.intervals,
+                    beacon_min_intervals,
+                    beacon_min_ms,
+                    beacon_max_ms,
+                    beacon_max_cv,
+                )
+                .map(|(mean_ms, cv)| (pair.conns, mean_ms, cv))
             }
         };
         if let Some((conns, mean_ms, cv)) = beacon {
@@ -543,7 +567,7 @@ impl BehaviorEngine {
         self.pairs
             .retain(|_, p| now.saturating_duration_since(p.last_seen) < IDLE_TIMEOUT);
         self.ja3_servers
-            .retain(|_, e| now.saturated_duration_since(e.last_seen) < IDLE_TIMEOUT);
+            .retain(|_, e| now.saturating_duration_since(e.last_seen) < IDLE_TIMEOUT);
     }
 
     /// Record a detection, apply its risk weight and append the resulting hits.
@@ -702,18 +726,24 @@ fn decayed_risk(risk: f64, risk_ts: Instant, decay_per_min: f64) -> f64 {
 }
 
 /// Coefficient of variation of the interval series, with mean/period sanity gates.
-fn periodic(intervals: &VecDeque<u64>, cfg: &BehaviorConfig) -> Option<(u64, f64)> {
-    if intervals.len() < cfg.beacon_min_intervals as usize {
+fn periodic(
+    intervals: &VecDeque<u64>,
+    min_intervals: u32,
+    min_ms: u64,
+    max_ms: u64,
+    max_cv: f64,
+) -> Option<(u64, f64)> {
+    if intervals.len() < min_intervals as usize {
         return None;
     }
     let n = intervals.len() as f64;
     let mean = intervals.iter().map(|&v| v as f64).sum::<f64>() / n;
-    if mean < cfg.beacon_min_interval_ms as f64 || mean > cfg.beacon_max_interval_ms as f64 {
+    if mean < min_ms as f64 || mean > max_ms as f64 {
         return None;
     }
     let var = intervals.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
     let cv = var.sqrt() / mean;
-    if cv > cfg.beacon_max_cv {
+    if cv > max_cv {
         return None;
     }
     Some((mean as u64, cv))
@@ -742,10 +772,10 @@ fn dga_reason(name: &str, cfg: &BehaviorConfig) -> Option<String> {
     if entropy < cfg.dga_entropy_threshold {
         return None;
     }
-    let digits = bytes.iter().filter(|b| b.is_ascii_digit()).count() as f64 / len;
+    let digits = bytes.iter().filter(|&&b| b.is_ascii_digit()).count() as f64 / len;
     let consonants = bytes
         .iter()
-        .filter(|b| b.is_ascii_alphabetic() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
+        .filter(|&&b| b.is_ascii_alphabetic() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'))
         .count() as f64 / len;
     if digits >= cfg.dga_min_digit_ratio {
         return Some(format!("entropy {:.2}, digit ratio {:.2}", entropy, digits));
@@ -784,25 +814,30 @@ mod tests {
         assert!(e.on_dns(ip("10.0.0.1"), "a.com").is_empty());
     }
 
+    /// Seed a pair with a fixed connection history so the periodicity gates are
+    /// exercised without depending on wall-clock timing.
+    fn seed_pair(e: &mut BehaviorEngine, src: IpAddr, dst: IpAddr, conns: u32, intervals: &[u64]) {
+        let pair = e.pair_mut(src, dst, Instant::now());
+        pair.conns = conns;
+        pair.last_conn = None;
+        for &iv in intervals {
+            pair.intervals.push_back(iv);
+        }
+    }
+
     #[test]
     fn beaconing_is_detected_on_regular_intervals() {
-        let mut e = engine();
-        let src = ip("10.0.0.1");
-        let dst = ip("203.0.113.9");
-        // 12 connections one minute apart (simulated via a tight loop is not
-        // possible, so drive the pair state directly through the public API
-        // with a tiny interval window).
         let mut c = cfg();
-        c.beacon_min_interval_ms = 0;
-        c.beacon_max_interval_ms = u64::MAX;
         c.beacon_min_conns = 3;
         c.beacon_min_intervals = 3;
-        c.beacon_max_cv = 1.0;
+        c.beacon_min_interval_ms = 1_000;
+        c.beacon_max_interval_ms = 60_000;
+        c.beacon_max_cv = 0.2;
         let mut e = BehaviorEngine::new(&c);
-        let mut hits = Vec::new();
-        for _ in 0..8 {
-            hits.extend(e.on_connection(src, dst, 443));
-        }
+        let src = ip("10.0.0.1");
+        let dst = ip("203.0.113.9");
+        seed_pair(&mut e, src, dst, 6, &[30_000; 6]);
+        let hits = e.on_connection(src, dst, 443);
         let beacon = hits
             .iter()
             .find(|h| h.signature_id == SIG_BEACON)
@@ -815,18 +850,24 @@ mod tests {
     #[test]
     fn irregular_intervals_are_not_beaconing() {
         let mut c = cfg();
-        c.beacon_min_interval_ms = 0;
-        c.beacon_max_interval_ms = u64::MAX;
         c.beacon_min_conns = 3;
         c.beacon_min_intervals = 3;
+        c.beacon_min_interval_ms = 1_000;
+        c.beacon_max_interval_ms = 100_000;
         c.beacon_max_cv = 0.05;
         let mut e = BehaviorEngine::new(&c);
         let src = ip("10.0.0.1");
         let dst = ip("203.0.113.9");
+        seed_pair(
+            &mut e,
+            src,
+            dst,
+            8,
+            &[1_000, 90_000, 2_000, 80_000, 1_500, 95_000],
+        );
         let mut hits = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..4 {
             hits.extend(e.on_connection(src, dst, 443));
-            std::thread::sleep(Duration::from_millis(7));
         }
         assert!(
             !hits.iter().any(|h| h.signature_id == SIG_BEACON),
@@ -948,23 +989,28 @@ mod tests {
         let mut c = cfg();
         c.risk_alert_threshold = 40.0;
         c.rarity_alerts_per_window = 100;
+        c.beacon_min_conns = 2;
+        c.beacon_min_intervals = 1;
+        c.beacon_min_interval_ms = 1_000;
+        c.beacon_max_interval_ms = 600_000;
+        c.beacon_max_cv = 0.2;
         let mut e = BehaviorEngine::new(&c);
         let src = ip("10.0.0.1");
-        let mut hits = Vec::new();
-        // Each beacon hit adds 25 points; two hits cross the 40 point threshold.
-        let mut c2 = c.clone();
-        c2.beacon_min_interval_ms = 0;
-        c2.beacon_max_interval_ms = u64::MAX;
-        c2.beacon_min_conns = 2;
-        c2.beacon_min_intervals = 1;
-        c2.beacon_max_cv = 1.0;
-        let mut e = BehaviorEngine::new(&c2);
-        for _ in 0..4 {
-            hits.extend(e.on_connection(src, ip("203.0.113.7"), 443));
-        }
+        let dst = ip("203.0.113.7");
+        // Beacon is 25 points and DGA is 20; neither crosses 40 alone, the
+        // second one trips the entity risk alert.
+        seed_pair(&mut e, src, dst, 4, &[30_000; 4]);
+        let mut hits = e.on_connection(src, dst, 443);
+        assert!(hits.iter().any(|h| h.signature_id == SIG_BEACON));
+        assert!(
+            !hits.iter().any(|h| h.signature_id == SIG_ENTITY_RISK),
+            "one signal must not cross the threshold"
+        );
+        hits.extend(e.on_dns(src, "kjhgfdsapoiwertyxcvbnmqw.example.com"));
         assert!(
             hits.iter().any(|h| h.signature_id == SIG_ENTITY_RISK),
-            "risk threshold should produce an entity risk alert"
+            "accumulated risk should produce an entity risk alert: {:?}",
+            hits.iter().map(|h| h.signature_id).collect::<Vec<_>>()
         );
         assert!(e.risk(&src) >= 40.0, "risk score should be elevated");
     }

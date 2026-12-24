@@ -486,7 +486,8 @@ fn incident_name(hit: &IncidentHit) -> String {
     }
 }
 
-fn json_escape(s: &str) -> String {    let mut out = String::with_capacity(s.len());
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
