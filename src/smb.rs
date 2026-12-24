@@ -446,14 +446,15 @@ mod tests {
         let w2 = nb_wrap(&cr);
 
         let mut stream = SmbStream::new();
-        let mut all = w1.clone();
-        all.extend_from_slice(&w2);
-        let first = stream.feed(&all[..70]);
+        assert!(stream.feed(&w1[..w1.len() - 10]).is_empty());
+        let mut second_part = w1[w1.len() - 10..].to_vec();
+        second_part.extend_from_slice(&w2[..50]);
+        let first = stream.feed(&second_part);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].share.as_deref(), Some("IPC$"));
         assert!(first[0].pipe.is_none());
 
-        let rest = stream.feed(&all[70..]);
+        let rest = stream.feed(&w2[50..]);
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].pipe.as_deref(), Some("svcctl"));
         assert_eq!(rest[0].command, "create");
