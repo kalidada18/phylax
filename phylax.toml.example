@@ -135,3 +135,14 @@ syslog = ""
 # track = "by_src"      # by_src | by_dst | global
 # limit = 5
 # seconds = 60
+
+[forensics]
+# Write a pcap of matching pre/post-trigger packets when an alert fires
+enabled = false
+dir = "/var/log/phylax/pcaps"
+ring_mb = 64
+pre_seconds = 10
+post_seconds = 10
+max_files = 256
+# medium | high | critical
+min_severity = "high"

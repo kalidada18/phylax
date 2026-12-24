@@ -24,6 +24,7 @@ pub struct Counters {
     behavior_hits: AtomicU64,
     rule_reloads: AtomicU64,
     ring_drops: AtomicU64,
+    kernel_drops: AtomicU64,
     incidents: AtomicU64,
     event_drops: AtomicU64,
     ioc_entries: AtomicU64,
@@ -98,6 +99,9 @@ impl Counters {
     pub fn inc_ring_drops(&self) {
         Self::bump(&self.ring_drops);
     }
+    pub fn inc_kernel_drops(&self, n: u64) {
+        self.kernel_drops.fetch_add(n, Ordering::Relaxed);
+    }
     pub fn inc_incidents(&self) {
         Self::bump(&self.incidents);
     }
@@ -113,6 +117,15 @@ impl Counters {
 
     pub fn get_packets(&self) -> u64 {
         self.packets.load(Ordering::Relaxed)
+    }
+    pub fn get_flows(&self) -> u64 {
+        self.flows.load(Ordering::Relaxed)
+    }
+    pub fn get_events_emitted(&self) -> u64 {
+        self.events_emitted.load(Ordering::Relaxed)
+    }
+    pub fn get_events_deduped(&self) -> u64 {
+        self.events_deduped.load(Ordering::Relaxed)
     }
     pub fn get_incidents(&self) -> u64 {
         self.incidents.load(Ordering::Relaxed)
@@ -149,6 +162,7 @@ impl Counters {
         m("phylax_behavior_hits_total", "Behavioral NDR detections", "counter", self.behavior_hits.load(r));
         m("phylax_rule_reloads_total", "Rule reloads", "counter", self.rule_reloads.load(r));
         m("phylax_ring_drops_total", "Capture ring drops", "counter", self.ring_drops.load(r));
+        m("phylax_kernel_drops_total", "Packets dropped by the kernel AF_PACKET socket", "counter", self.kernel_drops.load(r));
         m("phylax_incidents_total", "Incidents recorded", "counter", self.incidents.load(r));
         m("phylax_event_drops_total", "Events dropped", "counter", self.event_drops.load(r));
         m("phylax_ioc_entries", "Current IOC entries", "gauge", self.ioc_entries.load(r));
@@ -272,6 +286,7 @@ mod tests {
         c.set_stored_flows(7);
         c.inc_blocks();
         c.inc_ring_drops();
+        c.inc_kernel_drops(3);
         c.inc_incidents();
         c.inc_incidents();
         c.inc_event_drops();
@@ -287,6 +302,7 @@ mod tests {
             "# TYPE phylax_stored_flows gauge",
             "phylax_blocks_total 1",
             "phylax_ring_drops_total 1",
+            "phylax_kernel_drops_total 3",
             "phylax_yara_skips_total 0",
             "phylax_incidents_total 2",
             "# TYPE phylax_incidents_total counter",

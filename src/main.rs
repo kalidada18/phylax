@@ -9,10 +9,12 @@ mod correlate;
 mod dns;
 mod engine;
 mod event;
+mod forensics;
 mod http;
 mod http2;
 mod ioc;
 mod packet;
+mod pcap;
 mod response;
 mod rules;
 mod sigma;
@@ -40,15 +42,17 @@ use std::time::{Duration, Instant};
 use admin::Counters;
 use anomaly::{AnomalyEngine, AnomalyHit};
 use behavior::{BehaviorEngine, BehaviorHit};
-use capture::open_capture;
+use capture::{open_capture, read_packet_stats};
 use config::Config;
 use correlate::{community_id, flow_id, Correlator, IncidentHit};
 use dns::{parse_dns, qtype_name, DnsEvent};
 use engine::WebEngine;
 use event::{now_ms, Event, EventSink, Severity, ThresholdRule, ThresholdTrack};
+use forensics::ForensicRing;
 use http::{validate_request, HttpLimits, HttpRequest, HttpResponse, ValidationIssue};
 use ioc::IocSet;
 use packet::{parse_frame, FlowKey, PacketInfo};
+use pcap::PcapReader;
 use response::{BlockBackend, NftBackend, ResponseOrchestrator};
 use sigma::{SigmaEngine, SigmaMatch};
 use stream::{ConnectionTracker, MessageResult, TrackedMessage};
@@ -144,6 +148,10 @@ impl FlowTable {
     fn len(&self) -> usize {
         self.flows.len()
     }
+
+    fn drain_all(&mut self) -> Vec<(FlowKey, FlowStats)> {
+        self.flows.drain().collect()
+    }
 }
 
 fn flow_json(key: &FlowKey, f: &FlowStats) -> String {
@@ -176,6 +184,7 @@ struct Shared {
     yara: Mutex<Option<YaraEngine>>,
     counters: Arc<Counters>,
     learn: Option<Mutex<HashMap<u32, u64>>>,
+    forensics: Mutex<ForensicRing>,
     events: SyncSender<Event>,
 }
 
@@ -694,12 +703,64 @@ fn finish_flow(shared: &Shared, key: FlowKey, f: FlowStats) {
     }
 }
 
+fn process_packet(
+    shared: &Shared,
+    table: &mut FlowTable,
+    tracker: &mut ConnectionTracker,
+    frame: &[u8],
+) {
+    shared.counters.inc_packets();
+    if let Some(pkt) = parse_frame(frame) {
+        {
+            let mut fx = shared.forensics.lock().unwrap();
+            if fx.enabled() {
+                fx.on_packet(&pkt.key, frame);
+            }
+        }
+        let update = table.record(&pkt);
+        if let Some((k, f)) = update.evicted {
+            finish_flow(shared, k, f);
+        }
+        if update.is_new {
+            shared.counters.inc_flows(1);
+            check_ioc(shared, &pkt.key);
+            // Connection-level behavioral signals need the initiating
+            // side of a TCP conversation, not the response direction.
+            if update.initiator && pkt.key.proto == 6 {
+                let hits = {
+                    let mut b = shared.behavior.lock().unwrap();
+                    b.on_connection(pkt.key.src, pkt.key.dst, pkt.key.dport)
+                };
+                for hit in hits {
+                    emit_behavior(shared, &pkt.key, hit);
+                }
+            }
+        }
+        if pkt.key.proto == 17
+            && !pkt.payload.is_empty()
+            && (pkt.key.sport == 53 || pkt.key.dport == 53)
+        {
+            if let Some(ev) = parse_dns(pkt.payload) {
+                handle_dns(shared, &pkt.key, &ev);
+            }
+        }
+        if let Some(seq) = pkt.tcp_seq {
+            let msgs = tracker.feed(&pkt.key, seq, pkt.tcp_flags, pkt.payload);
+            if !msgs.is_empty() {
+                handle_messages(shared, msgs);
+            }
+        }
+    }
+    shared.counters.set_stored_flows(table.len() as u64);
+}
+
 fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
     let idle = Duration::from_secs(shared.cfg.flow.timeout_established_s);
     let mut table = FlowTable::new(shared.cfg.flow.max_concurrent_flows, idle);
     let mut tracker = ConnectionTracker::new(shared.limits.clone(), shared.cfg.flow.max_stream_bytes, idle);
     let mut buf = vec![0u8; 65536];
     let mut last_sweep = Instant::now();
+    let mut last_drop_alert = Instant::now();
 
     loop {
         let n = unsafe {
@@ -711,43 +772,7 @@ fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
             )
         };
         if n > 0 {
-            shared.counters.inc_packets();
-            if let Some(pkt) = parse_frame(&buf[..n as usize]) {
-                let update = table.record(&pkt);
-                if let Some((k, f)) = update.evicted {
-                    finish_flow(&shared, k, f);
-                }
-                if update.is_new {
-                    shared.counters.inc_flows(1);
-                    check_ioc(&shared, &pkt.key);
-                    // Connection-level behavioral signals need the initiating
-                    // side of a TCP conversation, not the response direction.
-                    if update.initiator && pkt.key.proto == 6 {
-                        let hits = {
-                            let mut b = shared.behavior.lock().unwrap();
-                            b.on_connection(pkt.key.src, pkt.key.dst, pkt.key.dport)
-                        };
-                        for hit in hits {
-                            emit_behavior(&shared, &pkt.key, hit);
-                        }
-                    }
-                }
-                if pkt.key.proto == 17
-                    && !pkt.payload.is_empty()
-                    && (pkt.key.sport == 53 || pkt.key.dport == 53)
-                {
-                    if let Some(ev) = parse_dns(pkt.payload) {
-                        handle_dns(&shared, &pkt.key, &ev);
-                    }
-                }
-                if let Some(seq) = pkt.tcp_seq {
-                    let msgs = tracker.feed(&pkt.key, seq, pkt.tcp_flags, pkt.payload);
-                    if !msgs.is_empty() {
-                        handle_messages(&shared, msgs);
-                    }
-                }
-            }
-            shared.counters.set_stored_flows(table.len() as u64);
+            process_packet(&shared, &mut table, &mut tracker, &buf[..n as usize]);
         } else if n < 0 {
             let err = std::io::Error::last_os_error();
             match err.raw_os_error() {
@@ -763,10 +788,79 @@ fn run_worker(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) {
                 finish_flow(&shared, k, f);
             }
             tracker.evict_idle();
+            if let Ok((_pkts, drops)) = read_packet_stats(fd.as_raw_fd()) {
+                if drops > 0 {
+                    shared.counters.inc_kernel_drops(drops as u64);
+                    if last_drop_alert.elapsed() >= Duration::from_secs(60) {
+                        last_drop_alert = Instant::now();
+                        let zero = FlowKey {
+                            src: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                            dst: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                            sport: 0,
+                            dport: 0,
+                            proto: 0,
+                        };
+                        let mut ev = base_event(&zero);
+                        ev.severity = Severity::Medium;
+                        ev.category = "sensor".to_string();
+                        ev.source_engine = "sensor".to_string();
+                        ev.signature_id = "sensor.kernel_drops".to_string();
+                        ev.signature_name = format!(
+                            "Kernel AF_PACKET dropped {} packets recently (capture overload; sensor partially blind)",
+                            drops
+                        );
+                        emit(&shared, ev);
+                    }
+                }
+            }
             shared.counters.set_stored_flows(table.len() as u64);
             last_sweep = Instant::now();
         }
     }
+}
+
+fn run_replay(path: &Path, shared: Arc<Shared>, ready: Arc<AtomicBool>) {
+    let mut reader = match PcapReader::open(path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("phylax: replay {}: {}", path.display(), e);
+            std::process::exit(1);
+        }
+    };
+    let idle = Duration::from_secs(shared.cfg.flow.timeout_established_s);
+    let mut table = FlowTable::new(shared.cfg.flow.max_concurrent_flows, idle);
+    let mut tracker =
+        ConnectionTracker::new(shared.limits.clone(), shared.cfg.flow.max_stream_bytes, idle);
+    ready.store(true, Ordering::Relaxed);
+
+    loop {
+        match reader.next_packet() {
+            Ok(Some((_ts_ms, frame))) => process_packet(&shared, &mut table, &mut tracker, &frame),
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("phylax: replay read {}: {}", path.display(), e);
+                std::process::exit(1);
+            }
+        }
+    }
+    for (k, f) in table.drain_all() {
+        finish_flow(&shared, k, f);
+    }
+    // Give the router thread time to drain the bounded event queue before exit.
+    thread::sleep(Duration::from_millis(500));
+    println!(
+        "{{\"type\":\"replay_summary\",\"packets\":{},\"flows\":{},\"events_emitted\":{},\"events_deduped\":{}}}",
+        shared.counters.get_packets(),
+        shared.counters.get_flows(),
+        shared.counters.get_events_emitted(),
+        shared.counters.get_events_deduped()
+    );
+    eprintln!(
+        "phylax: replay finished: {} packet(s), {} flow(s) (blocking disabled)",
+        shared.counters.get_packets(),
+        shared.counters.get_flows()
+    );
+    std::process::exit(0);
 }
 
 fn ioc_paths_for(cfg: &Config) -> Vec<String> {
@@ -835,6 +929,7 @@ fn load_sigma_engine(cfg: &Config) -> Option<SigmaEngine> {
 
 fn print_usage() {
     println!("Usage: phylax [--config FILE] [--learn] [IFACE] [IOC_FILE]");
+    println!("       phylax [--config FILE] --replay CAPTURE.pcap");
     println!("       phylax --detect-profile");
     println!("       phylax doctor [--config FILE]");
 }
@@ -958,6 +1053,7 @@ impl Router {
         };
         let category = ev.category.clone();
         let severity = ev.severity;
+        let signature_id = ev.signature_id.clone();
         let method = ev.http_method.clone();
         let uri = ev.http_uri.clone();
         let tactic = correlate::tactic_for(&category, &ev.signature_id);
@@ -977,6 +1073,12 @@ impl Router {
         let printed = self.sink.emit(ev);
         if printed {
             self.shared.counters.inc_events_emitted();
+            let mut fx = self.shared.forensics.lock().unwrap();
+            if fx.severity_enabled(severity) {
+                if let Some(p) = fx.trigger(&key, &signature_id) {
+                    eprintln!("phylax: forensic pcap written: {}", p.display());
+                }
+            }
         } else {
             self.shared.counters.inc_events_deduped();
             return;
@@ -1108,6 +1210,7 @@ fn main() {
     let mut detect_profile_flag = false;
     let mut learn = false;
     let mut doctor = false;
+    let mut replay_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1118,6 +1221,14 @@ fn main() {
                     std::process::exit(2);
                 }
                 config_path = Some(PathBuf::from(&args[i]));
+            }
+            "--replay" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("phylax: --replay needs a pcap file path");
+                    std::process::exit(2);
+                }
+                replay_path = Some(PathBuf::from(&args[i]));
             }
             "--detect-profile" => detect_profile_flag = true,
             "--learn" => learn = true,
@@ -1207,10 +1318,12 @@ fn main() {
         yara: Mutex::new(yara),
         counters: counters.clone(),
         learn: if learn { Some(Mutex::new(HashMap::new())) } else { None },
+        forensics: Mutex::new(ForensicRing::new(&cfg.forensics)),
         events: tx,
     });
 
-    let response = if cfg.response.enabled && !learn {
+    // Replay never enforces nftables blocks, even if response.enabled is true.
+    let response = if cfg.response.enabled && !learn && replay_path.is_none() {
         let backend: Box<dyn BlockBackend> = Box::new(NftBackend::new(cfg.response.dry_run));
         Some(ResponseOrchestrator::new(cfg.response.clone(), vec![], backend))
     } else {
@@ -1224,6 +1337,11 @@ fn main() {
         rx,
     };
     thread::spawn(move || router.run());
+
+    if let Some(path) = replay_path {
+        run_replay(&path, shared, ready);
+        return;
+    }
 
     let iface = cfg.capture.interface.clone();
     let workers = cfg.capture.workers.max(1);

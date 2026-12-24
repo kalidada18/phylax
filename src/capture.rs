@@ -81,6 +81,35 @@ pub fn fanout_arg(group: u16) -> i32 {
     ((group as i32) << 16) | PACKET_FANOUT_HASH
 }
 
+const PACKET_STATISTICS: libc::c_int = 6;
+
+/// Linux returns counts accumulated since the previous PACKET_STATISTICS call
+/// and resets its counters on read, so callers sum deltas rather than diffing.
+#[repr(C)]
+struct TpacketStats {
+    tp_packets: u32,
+    tp_drops: u32,
+}
+
+/// Returns `(packets, drops)` accumulated on this AF_PACKET socket since the last call.
+pub fn read_packet_stats(fd: std::os::fd::RawFd) -> io::Result<(u32, u32)> {
+    let mut st = TpacketStats { tp_packets: 0, tp_drops: 0 };
+    let mut len = mem::size_of::<TpacketStats>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_PACKET,
+            PACKET_STATISTICS,
+            &mut st as *mut TpacketStats as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((st.tp_packets, st.tp_drops))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

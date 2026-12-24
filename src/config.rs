@@ -18,6 +18,7 @@ pub struct Config {
     pub ioc: IocConfig,
     pub sigma: SigmaConfig,
     pub output: OutputConfig,
+    pub forensics: ForensicsConfig,
     #[serde(default)]
     pub thresholds: Vec<ThresholdConfig>,
 }
@@ -42,6 +43,39 @@ pub struct CaptureConfig {
 impl Default for CaptureConfig {
     fn default() -> Self {
         CaptureConfig { interface: "eth0".to_string(), workers: 2 }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForensicsConfig {
+    /// Capture pre/post-trigger pcaps for emitted alerts.
+    pub enabled: bool,
+    /// Directory where forensic pcap files are written.
+    pub dir: String,
+    /// In-memory ring budget in MiB.
+    pub ring_mb: u64,
+    /// Seconds of buffered traffic to include before the alert.
+    pub pre_seconds: u64,
+    /// Seconds to keep recording the flow after the alert.
+    pub post_seconds: u64,
+    /// Maximum number of pcap files to keep in `dir` (oldest closed ones pruned).
+    pub max_files: usize,
+    /// Minimum severity to capture: "medium", "high", or "critical".
+    pub min_severity: String,
+}
+
+impl Default for ForensicsConfig {
+    fn default() -> Self {
+        ForensicsConfig {
+            enabled: false,
+            dir: "/var/log/phylax/pcaps".to_string(),
+            ring_mb: 64,
+            pre_seconds: 10,
+            post_seconds: 10,
+            max_files: 256,
+            min_severity: "high".to_string(),
+        }
     }
 }
 
@@ -485,6 +519,21 @@ impl Config {
         }
         if self.sigma.max_state_entries == 0 {
             errors.push("sigma.max_state_entries must be >= 1".to_string());
+        }
+        if self.forensics.enabled && self.forensics.dir.trim().is_empty() {
+            errors.push("forensics.dir must not be empty when forensics.enabled = true".to_string());
+        }
+        if self.forensics.ring_mb == 0 || self.forensics.ring_mb > 4096 {
+            errors.push("forensics.ring_mb must be 1..=4096".to_string());
+        }
+        if self.forensics.max_files == 0 {
+            errors.push("forensics.max_files must be >= 1".to_string());
+        }
+        if self.forensics.pre_seconds > 3600 || self.forensics.post_seconds > 3600 {
+            errors.push("forensics.pre_seconds and post_seconds must be <= 3600".to_string());
+        }
+        if !matches!(self.forensics.min_severity.as_str(), "medium" | "high" | "critical") {
+            errors.push("forensics.min_severity must be medium, high, or critical".to_string());
         }
         for t in &self.thresholds {
             if !matches!(t.track.as_str(), "by_src" | "by_dst" | "global") {
