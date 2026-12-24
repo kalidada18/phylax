@@ -367,12 +367,15 @@ impl Operator {
                 Ok(ip) => nets.iter().any(|(net, prefix)| cidr_contains(*net, *prefix, ip)),
                 Err(_) => false,
             },
+            // ModSecurity's `@validate*` operators are inverted: they match when
+            // the validation fails. The CRS writes them accordingly, e.g. rule
+            // 920270 (`@validateByteRange 1-255`, "null character") has no `!`.
             Operator::ByteRange(ranges) => val
                 .as_bytes()
                 .iter()
-                .all(|b| ranges.iter().any(|(lo, hi)| b >= lo && b <= hi)),
-            Operator::ValidateUtf8 => !val.contains('\u{FFFD}'),
-            Operator::ValidateUrlEncoding => valid_url_encoding(val),
+                .any(|b| !ranges.iter().any(|(lo, hi)| b >= lo && b <= hi)),
+            Operator::ValidateUtf8 => utf8_encoding_invalid(val),
+            Operator::ValidateUrlEncoding => !valid_url_encoding(val),
         }
     }
 
@@ -1277,6 +1280,26 @@ fn parse_byte_ranges(arg: &str) -> Result<Vec<(u8, u8)>, String> {
         return Err("@validateByteRange: no ranges".to_string());
     }
     Ok(out)
+}
+
+/// True when `val`, after resolving `%XX` escapes, is not valid UTF-8.
+/// Raw non-ASCII characters are already UTF-8 because `val` is a Rust `String`.
+fn utf8_encoding_invalid(val: &str) -> bool {
+    let b = val.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    std::str::from_utf8(&out).is_err()
 }
 
 fn valid_url_encoding(val: &str) -> bool {
@@ -2687,8 +2710,11 @@ SecAction "id:1,pass"
 SecMarker "END"
 "#;
         let (rs, stats) = load_text(conf, 1);
-        assert_eq!(rs.len(), 1);
+        // The SecAction is loaded as a nolog bookkeeping rule alongside the
+        // SecRule, so two Rule entries exist but only one is loaded as a rule.
+        assert_eq!(rs.len(), 2);
         assert_eq!(stats.loaded, 1);
+        assert_eq!(stats.actions, 1);
         assert_eq!(stats.skipped, 0);
         let m = rs.inspect(&get("/?x=%45VIL", "x=%45VIL"));
         assert_eq!(m.len(), 1);
@@ -3126,7 +3152,8 @@ SecRule ARGS "@contains foo" "id:1312,msg:'second link',chain"
 SecRule MATCHED_VARS "@contains nomatch" "t:none,setvar:'tx.narrowed=2'"
 "#;
         let (rs, stats) = load_text(conf, 1);
-        assert_eq!(rs.len(), 4, "skipped={}", stats.skipped);
+        // Three rule entries: the 1310 chain, standalone 1311 and the 1312 chain.
+        assert_eq!(rs.len(), 3, "skipped={}", stats.skipped);
         let m = rs.inspect(&get("/?x=foobar", "x=foobar"));
         assert!(m.iter().any(|x| x.rule_id == 1311));
         // The second chain does not narrow down, so it never fires.

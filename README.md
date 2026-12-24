@@ -152,6 +152,7 @@ Fidelity notes — behaviour that differs from ModSecurity but stays safe:
 | Area | Behaviour |
 |---|---|
 | `@within` policy lists | The CRS compares pipe-delimited lists that live in `tx.*` (allowed methods, content types, HTTP versions). The list is expanded at match time, so `GET` matches `\|GET\|` but not `GETX`. |
+| `@validateByteRange` / `@validateUtf8Encoding` / `@validateUrlEncoding` | Inverted like ModSecurity's: they match when validation *fails*. The CRS writes them without `!` (e.g. 920270 `@validateByteRange 1-255` catches null bytes), so returning "valid" would flag every request. |
 | `REQUEST_FILENAME` / `REQUEST_BASENAME` | ModSecurity semantics: the filename is the URI path (`/dir/index.php`), the basename the last segment with extension (`index.php`). Restricted-path and restricted-extension rules rely on this. |
 | Empty header values | A header with an empty value produces no variable, so the "empty header" rules (920290, 920310, 920311, 920330) stay silent instead of firing. |
 | Non-`tx` macros | `%{request_headers.host}` and friends cannot be resolved, so rule 943100 (session fixation) stays silent. `%{tx.*}`, `%{MATCHED_VAR*}` and the anomaly-score constants resolve. |
